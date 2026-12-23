@@ -1,0 +1,629 @@
+package com.example.ui.screens
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.view.MotionEvent
+import android.view.View
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.engine.BrushEngine
+import com.example.engine.GuideEngine
+import com.example.engine.RenderCompositor
+import com.example.model.AppSettings
+import com.example.model.BrushPreset
+import com.example.model.CanvasPoint
+import com.example.model.EraserSettings
+import com.example.model.ImportedFont
+import com.example.model.MangaPage
+import com.example.model.SelectionMode
+import com.example.model.StudioProject
+import com.example.model.ToolType
+import com.example.viewmodel.StudioViewModel
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+@Composable
+fun DrawingCanvasView(
+    project: StudioProject,
+    page: MangaPage,
+    layerBitmaps: Map<String, Bitmap>,
+    allBrushes: List<BrushPreset>,
+    importedFonts: List<ImportedFont>,
+    activeBrush: BrushPreset,
+    activeLayerId: String?,
+    activeTool: ToolType,
+    primaryColorArgb: Long,
+    eraserSettings: EraserSettings,
+    transparentColorMode: Boolean,
+    selectionMode: SelectionMode,
+    selectionRect: RectF?,
+    selectionPathPoints: List<CanvasPoint>,
+    zoomPercent: Float,
+    rotationDeg: Float,
+    flipH: Boolean,
+    flipV: Boolean,
+    canvasRevision: Int,
+    settings: AppSettings,
+    viewModel: StudioViewModel,
+    modifier: Modifier = Modifier
+) {
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            StudioCanvasSurfaceView(ctx, viewModel)
+        },
+        update = { view ->
+            view.syncState(
+                project = project,
+                page = page,
+                layerBitmaps = layerBitmaps,
+                allBrushes = allBrushes,
+                importedFonts = importedFonts,
+                activeBrush = activeBrush,
+                activeLayerId = activeLayerId,
+                activeTool = activeTool,
+                primaryColorArgb = primaryColorArgb,
+                eraserSettings = eraserSettings,
+                transparentColorMode = transparentColorMode,
+                selectionMode = selectionMode,
+                selectionRect = selectionRect,
+                selectionPathPoints = selectionPathPoints,
+                zoomPercent = zoomPercent,
+                rotationDeg = rotationDeg,
+                flipH = flipH,
+                flipV = flipV,
+                revision = canvasRevision,
+                settings = settings
+            )
+        }
+    )
+}
+
+/**
+ * Lag-free hardware-accelerated manga canvas view:
+ * - Caches the full flattened scene (layers + blend modes + masks + panels + bubbles + text + guides)
+ *   into an offscreen GPU-blitted Bitmap whenever [revision] changes.
+ * - During active finger/stylus MOVE frames, onDraw() does 1 bitmap blit + ONLY the active stroke preview!
+ * - Decimates sub-2px duplicate points while recording so long strokes stay ultra-fast & buttery smooth.
+ * - Caches active panel & selection clip paths across frames.
+ */
+private class StudioCanvasSurfaceView(
+    context: Context,
+    private val viewModel: StudioViewModel
+) : View(context) {
+
+    init {
+        setLayerType(LAYER_TYPE_HARDWARE, null)
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    private var project: StudioProject? = null
+    private var page: MangaPage? = null
+    private var layerBitmaps: Map<String, Bitmap> = emptyMap()
+    private var allBrushes: List<BrushPreset> = emptyList()
+    private var importedFonts: List<ImportedFont> = emptyList()
+    private var activeBrush: BrushPreset? = null
+    private var activeLayerId: String? = null
+    private var activeTool: ToolType = ToolType.PEN
+    private var primaryColorArgb: Long = 0xFF14151CL
+    private var eraserSettings: EraserSettings = EraserSettings()
+    private var transparentColorMode: Boolean = false
+    private var selectionMode: SelectionMode = SelectionMode.RECTANGLE
+    private var selectionRect: RectF? = null
+    private var selectionPathPoints: List<CanvasPoint> = emptyList()
+    private var zoomScale: Float = 1f
+    private var rotationDeg: Float = 0f
+    private var flipH: Boolean = false
+    private var flipV: Boolean = false
+    private var settings: AppSettings = AppSettings()
+
+    // Cached offscreen scene bitmap (eliminates full-layer recompositing during live strokes!)
+    private var cachedSceneBitmap: Bitmap? = null
+    private var cachedSceneCanvas: Canvas? = null
+    private var cachedRevision: Int = -1
+    private var cachedPageId: String = ""
+    private var sceneDirty: Boolean = true
+
+    // Cached clip paths for the current stroke
+    private var strokePanelClip: Path? = null
+    private var strokeSelClip: Path? = null
+
+    // Panning & viewport transform
+    private var panX: Float = 0f
+    private var panY: Float = 0f
+    private val canvasToView = Matrix()
+    private val viewToCanvas = Matrix()
+    private val mapPointBuf = FloatArray(2)
+
+    // Active stroke / gesture state
+    private val activeStroke = mutableListOf<CanvasPoint>()
+    private var isStylusEraser = false
+    private var isMultiTouch = false
+    private var prevSpan = 1f
+    private var prevAngle = 0f
+    private var prevFocusX = 0f
+    private var prevFocusY = 0f
+    private var multiTouchStartMs = 0L
+    private var maxPointersInGesture = 0
+    private var multiTouchMoved = false
+
+    // Selection / Gradient / Drag state
+    private var dragStartCanvas: CanvasPoint? = null
+    private var dragCurCanvas: CanvasPoint? = null
+    private var draggingObjectId: String? = null
+    private var draggingIsBubble: Boolean = false
+    private var dragObjOriginX = 0f
+    private var dragObjOriginY = 0f
+
+    // Reusable paints
+    private val bgPaint = Paint().apply { color = Color.parseColor("#0D0E13") }
+    private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val shadowPaint = Paint().apply { color = Color.argb(115, 0, 0, 0) }
+    private val antsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.6f
+        color = Color.parseColor("#7C6AF6")
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
+    private val gradPreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        color = Color.parseColor("#2EC5E6")
+    }
+    private val eraserCursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f
+        color = Color.parseColor("#FFFFFF")
+    }
+    private val tempRect = RectF()
+    private val tempLassoPath = Path()
+
+    fun syncState(
+        project: StudioProject,
+        page: MangaPage,
+        layerBitmaps: Map<String, Bitmap>,
+        allBrushes: List<BrushPreset>,
+        importedFonts: List<ImportedFont>,
+        activeBrush: BrushPreset,
+        activeLayerId: String?,
+        activeTool: ToolType,
+        primaryColorArgb: Long,
+        eraserSettings: EraserSettings,
+        transparentColorMode: Boolean,
+        selectionMode: SelectionMode,
+        selectionRect: RectF?,
+        selectionPathPoints: List<CanvasPoint>,
+        zoomPercent: Float,
+        rotationDeg: Float,
+        flipH: Boolean,
+        flipV: Boolean,
+        revision: Int,
+        settings: AppSettings
+    ) {
+        this.project = project
+        this.page = page
+        this.layerBitmaps = layerBitmaps
+        this.allBrushes = allBrushes
+        this.importedFonts = importedFonts
+        this.activeBrush = activeBrush
+        this.activeLayerId = activeLayerId
+        this.activeTool = activeTool
+        this.primaryColorArgb = primaryColorArgb
+        this.eraserSettings = eraserSettings
+        this.transparentColorMode = transparentColorMode
+        this.selectionMode = selectionMode
+        this.selectionRect = selectionRect
+        this.selectionPathPoints = selectionPathPoints
+        this.zoomScale = (zoomPercent / 100f).coerceIn(0.1f, 16f)
+        this.rotationDeg = rotationDeg
+        this.flipH = flipH
+        this.flipV = flipV
+        this.settings = settings
+
+        if (revision != cachedRevision || page.id != cachedPageId) {
+            cachedRevision = revision
+            cachedPageId = page.id
+            sceneDirty = true
+        }
+        invalidate()
+    }
+
+    private fun rebuildSceneCacheIfNeeded(p: StudioProject, pg: MangaPage) {
+        val cur = cachedSceneBitmap
+        if (!sceneDirty && cur != null && !cur.isRecycled && cur.width == p.widthPx && cur.height == p.heightPx) {
+            return
+        }
+        val targetBmp = if (cur != null && !cur.isRecycled && cur.width == p.widthPx && cur.height == p.heightPx) {
+            cur.eraseColor(Color.TRANSPARENT)
+            cur
+        } else {
+            cur?.let { if (!it.isRecycled) it.recycle() }
+            Bitmap.createBitmap(p.widthPx, p.heightPx, Bitmap.Config.ARGB_8888).also {
+                cachedSceneBitmap = it
+                cachedSceneCanvas = Canvas(it)
+            }
+        }
+        val targetCanvas = cachedSceneCanvas ?: Canvas(targetBmp).also { cachedSceneCanvas = it }
+        RenderCompositor.renderPage(
+            context = context,
+            target = targetCanvas,
+            width = p.widthPx,
+            height = p.heightPx,
+            page = pg,
+            layerBitmaps = layerBitmaps,
+            allBrushes = allBrushes,
+            importedFonts = importedFonts,
+            guides = p.guides,
+            includeGuides = true,
+            includeTransparencyGrid = true,
+            transparentBgForExport = false,
+            activePanelId = pg.activePanelId,
+            useScratchPool = true
+        )
+        sceneDirty = false
+    }
+
+    private fun updateMatrices() {
+        val p = project ?: return
+        val vw = width.toFloat().coerceAtLeast(1f)
+        val vh = height.toFloat().coerceAtLeast(1f)
+        val fitScale = min(vw / p.widthPx.toFloat(), vh / p.heightPx.toFloat()) * 0.90f
+        val totalScale = fitScale * zoomScale
+
+        canvasToView.reset()
+        canvasToView.postTranslate(-p.widthPx * 0.5f, -p.heightPx * 0.5f)
+        canvasToView.postScale(totalScale * if (flipH) -1f else 1f, totalScale * if (flipV) -1f else 1f)
+        canvasToView.postRotate(rotationDeg)
+        canvasToView.postTranslate(vw * 0.5f + panX, vh * 0.5f + panY)
+        canvasToView.invert(viewToCanvas)
+    }
+
+    private fun toCanvasPoint(vx: Float, vy: Float, pressure: Float, tilt: Float = 0f, orient: Float = 0f): CanvasPoint {
+        mapPointBuf[0] = vx
+        mapPointBuf[1] = vy
+        viewToCanvas.mapPoints(mapPointBuf)
+        return CanvasPoint(mapPointBuf[0], mapPointBuf[1], pressure.coerceIn(0.08f, 1.35f), tilt, orient, System.currentTimeMillis())
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val p = project ?: return
+        val pg = page ?: return
+        updateMatrices()
+        rebuildSceneCacheIfNeeded(p, pg)
+
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+
+        canvas.save()
+        canvas.concat(canvasToView)
+
+        // Sheet drop shadow
+        canvas.drawRect(10f, 14f, p.widthPx + 10f, p.heightPx + 14f, shadowPaint)
+
+        // Single blazing-fast cached scene blit!
+        cachedSceneBitmap?.let { bmp ->
+            if (!bmp.isRecycled) canvas.drawBitmap(bmp, 0f, 0f, blitPaint)
+        }
+
+        // ONLY draw the active live stroke on top (no layer re-compositing!)
+        if (activeStroke.isNotEmpty() && !isMultiTouch) {
+            val brush = activeBrush
+            val isErase = isStylusEraser || activeTool == ToolType.ERASER || transparentColorMode
+            val sp = if (strokePanelClip != null) canvas.save().also { canvas.clipPath(strokePanelClip!!) } else -1
+            val ss = if (strokeSelClip != null) canvas.save().also { canvas.clipPath(strokeSelClip!!) } else -1
+            if (!isErase && brush != null) {
+                val mirrored = GuideEngine.expandSymmetry(activeStroke, p.guides, p.widthPx.toFloat(), p.heightPx.toFloat())
+                mirrored.forEach { pts ->
+                    BrushEngine.renderStroke(
+                        canvas = canvas,
+                        rawPoints = pts,
+                        brush = brush,
+                        colorArgb = primaryColorArgb,
+                        overrideSizePx = brush.sizePx,
+                        overrideOpacity = brush.opacity,
+                        pressureMultiplier = settings.pressureSensitivity
+                    )
+                }
+            } else if (isErase) {
+                val last = activeStroke.last()
+                canvas.drawCircle(last.x, last.y, max(4f, eraserSettings.sizePx * 0.5f), eraserCursorPaint)
+            }
+            if (ss >= 0) canvas.restoreToCount(ss)
+            if (sp >= 0) canvas.restoreToCount(sp)
+        }
+
+        // Selection marching ants overlay
+        selectionRect?.let { r ->
+            if (selectionMode == SelectionMode.ELLIPSE) canvas.drawOval(r, antsPaint)
+            else canvas.drawRect(r, antsPaint)
+        }
+        if (selectionPathPoints.size >= 2) {
+            tempLassoPath.reset()
+            tempLassoPath.moveTo(selectionPathPoints[0].x, selectionPathPoints[0].y)
+            for (i in 1 until selectionPathPoints.size) {
+                tempLassoPath.lineTo(selectionPathPoints[i].x, selectionPathPoints[i].y)
+            }
+            tempLassoPath.close()
+            canvas.drawPath(tempLassoPath, antsPaint)
+        }
+
+        if (activeTool == ToolType.GRADIENT && dragStartCanvas != null && dragCurCanvas != null) {
+            canvas.drawLine(dragStartCanvas!!.x, dragStartCanvas!!.y, dragCurCanvas!!.x, dragCurCanvas!!.y, gradPreviewPaint)
+            canvas.drawCircle(dragStartCanvas!!.x, dragStartCanvas!!.y, 10f, gradPreviewPaint)
+            canvas.drawCircle(dragCurCanvas!!.x, dragCurCanvas!!.y, 10f, gradPreviewPaint)
+        }
+
+        if (activeTool == ToolType.SELECT && dragStartCanvas != null && dragCurCanvas != null &&
+            (selectionMode == SelectionMode.RECTANGLE || selectionMode == SelectionMode.ELLIPSE)
+        ) {
+            tempRect.set(
+                min(dragStartCanvas!!.x, dragCurCanvas!!.x),
+                min(dragStartCanvas!!.y, dragCurCanvas!!.y),
+                max(dragStartCanvas!!.x, dragCurCanvas!!.x),
+                max(dragStartCanvas!!.y, dragCurCanvas!!.y)
+            )
+            if (selectionMode == SelectionMode.ELLIPSE) canvas.drawOval(tempRect, antsPaint)
+            else canvas.drawRect(tempRect, antsPaint)
+        }
+
+        canvas.restore()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val p = project ?: return false
+        val pg = page ?: return false
+        updateMatrices()
+
+        if (event.pointerCount >= 2) {
+            if (!isMultiTouch) {
+                isMultiTouch = true
+                activeStroke.clear()
+                dragStartCanvas = null
+                multiTouchStartMs = System.currentTimeMillis()
+                multiTouchMoved = false
+                prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
+                prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
+                prevSpan = max(10f, hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0)))
+                prevAngle = Math.toDegrees(atan2((event.getY(1) - event.getY(0)).toDouble(), (event.getX(1) - event.getX(0)).toDouble())).toFloat()
+            }
+            maxPointersInGesture = max(maxPointersInGesture, event.pointerCount)
+
+            if (event.actionMasked == MotionEvent.ACTION_MOVE && event.pointerCount >= 2) {
+                val fx = (event.getX(0) + event.getX(1)) * 0.5f
+                val fy = (event.getY(0) + event.getY(1)) * 0.5f
+                val span = max(10f, hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0)))
+                val angle = Math.toDegrees(atan2((event.getY(1) - event.getY(0)).toDouble(), (event.getX(1) - event.getX(0)).toDouble())).toFloat()
+                if (hypot(fx - prevFocusX, fy - prevFocusY) > 4f || kotlin.math.abs(span - prevSpan) > 4f) {
+                    multiTouchMoved = true
+                }
+                panX += (fx - prevFocusX)
+                panY += (fy - prevFocusY)
+                val nextZoom = (zoomScale * (span / prevSpan)).coerceIn(0.15f, 12f)
+                val dAngle = angle - prevAngle
+                if (kotlin.math.abs(dAngle) < 35f) {
+                    viewModel.setRotation(rotationDeg + dAngle)
+                }
+                viewModel.setZoom(nextZoom * 100f)
+                prevFocusX = fx; prevFocusY = fy; prevSpan = span; prevAngle = angle
+                invalidate()
+            }
+            return true
+        }
+
+        if (event.actionMasked == MotionEvent.ACTION_UP && isMultiTouch) {
+            val elapsed = System.currentTimeMillis() - multiTouchStartMs
+            if (!multiTouchMoved && elapsed < 260L) {
+                if (maxPointersInGesture == 2 && settings.twoFingerTapUndo) viewModel.undo()
+                else if (maxPointersInGesture >= 3 && settings.threeFingerTapRedo) viewModel.redo()
+            }
+            isMultiTouch = false
+            maxPointersInGesture = 0
+            invalidate()
+            return true
+        }
+
+        val toolType = event.getToolType(0)
+        val isStylus = toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
+        if (!isStylus && !settings.fingerDrawingEnabled) return true
+
+        isStylusEraser = toolType == MotionEvent.TOOL_TYPE_ERASER || (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0)
+        val tilt = event.getAxisValue(MotionEvent.AXIS_TILT)
+        val orient = event.getAxisValue(MotionEvent.AXIS_ORIENTATION)
+        val pt = toCanvasPoint(event.x, event.y, event.pressure, tilt, orient)
+
+        when (activeTool) {
+            ToolType.MOVE -> handleMoveObject(event, pt, pg)
+            ToolType.TRANSFORM -> handlePanCanvas(event)
+            ToolType.EYEDROPPER -> {
+                if (event.actionMasked == MotionEvent.ACTION_UP) viewModel.pickColorFromCanvas(pt.x, pt.y)
+            }
+            ToolType.FILL -> {
+                if (event.actionMasked == MotionEvent.ACTION_UP) viewModel.applyFloodFill(pt.x, pt.y)
+            }
+            ToolType.GRADIENT -> handleGradient(event, pt)
+            ToolType.SELECT -> handleSelection(event, pt)
+            ToolType.PANEL -> {
+                if (event.actionMasked == MotionEvent.ACTION_UP) selectPanelUnderPoint(pt, p, pg)
+            }
+            ToolType.TEXT, ToolType.BUBBLE -> handleMoveObject(event, pt, pg)
+            else -> handleDrawStroke(event, pt, p, tilt, orient)
+        }
+        return true
+    }
+
+    private fun appendPointFiltered(candidate: CanvasPoint) {
+        val last = activeStroke.lastOrNull()
+        if (last == null || hypot(candidate.x - last.x, candidate.y - last.y) >= 2.0f) {
+            activeStroke.add(candidate)
+        }
+    }
+
+    private fun handleDrawStroke(event: MotionEvent, pt: CanvasPoint, p: StudioProject, tilt: Float, orient: Float) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                activeStroke.clear()
+                strokePanelClip = viewModel.activePanelClipPath()
+                strokeSelClip = viewModel.activeSelectionPath()
+                activeStroke.add(pt)
+                invalidate()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val anchor = activeStroke.firstOrNull()
+                val wf = p.widthPx.toFloat()
+                val hf = p.heightPx.toFloat()
+                for (h in 0 until event.historySize) {
+                    val hp = toCanvasPoint(event.getHistoricalX(h), event.getHistoricalY(h), event.getHistoricalPressure(h), tilt, orient)
+                    appendPointFiltered(GuideEngine.snapPoint(hp, anchor, p.guides, wf, hf))
+                }
+                appendPointFiltered(GuideEngine.snapPoint(pt, anchor, p.guides, wf, hf))
+                invalidate()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (activeStroke.isNotEmpty()) {
+                    val copy = activeStroke.toList()
+                    activeStroke.clear()
+                    viewModel.commitStroke(copy, isStylusEraser = isStylusEraser)
+                }
+                strokePanelClip = null
+                strokeSelClip = null
+                invalidate()
+            }
+        }
+    }
+
+    private fun handleGradient(event: MotionEvent, pt: CanvasPoint) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { dragStartCanvas = pt; dragCurCanvas = pt; invalidate() }
+            MotionEvent.ACTION_MOVE -> { dragCurCanvas = pt; invalidate() }
+            MotionEvent.ACTION_UP -> {
+                dragStartCanvas?.let { s -> viewModel.applyGradient(s.x, s.y, pt.x, pt.y) }
+                dragStartCanvas = null; dragCurCanvas = null
+                invalidate()
+            }
+        }
+    }
+
+    private fun handleSelection(event: MotionEvent, pt: CanvasPoint) {
+        when (selectionMode) {
+            SelectionMode.MAGIC_WAND, SelectionMode.QUICK -> {
+                if (event.actionMasked == MotionEvent.ACTION_UP) viewModel.magicWandAt(pt.x, pt.y)
+            }
+            SelectionMode.LASSO, SelectionMode.POLYGON -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        activeStroke.clear(); activeStroke.add(pt)
+                        viewModel.setSelectionLasso(activeStroke.toList())
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        appendPointFiltered(pt)
+                        viewModel.setSelectionLasso(activeStroke.toList())
+                    }
+                    MotionEvent.ACTION_UP -> activeStroke.clear()
+                }
+            }
+            else -> {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { dragStartCanvas = pt; dragCurCanvas = pt; invalidate() }
+                    MotionEvent.ACTION_MOVE -> { dragCurCanvas = pt; invalidate() }
+                    MotionEvent.ACTION_UP -> {
+                        dragStartCanvas?.let { s ->
+                            val r = RectF(min(s.x, pt.x), min(s.y, pt.y), max(s.x, pt.x), max(s.y, pt.y))
+                            viewModel.setSelectionRect(if (r.width() > 8f && r.height() > 8f) r else null)
+                        }
+                        dragStartCanvas = null; dragCurCanvas = null
+                        invalidate()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleMoveObject(event: MotionEvent, pt: CanvasPoint, pg: MangaPage) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val hitBubble = pg.speechBubbles.lastOrNull { b ->
+                    pt.x in (b.x - b.width * 0.5f)..(b.x + b.width * 0.5f) &&
+                        pt.y in (b.y - b.height * 0.5f)..(b.y + b.height * 0.5f)
+                }
+                if (hitBubble != null) {
+                    draggingObjectId = hitBubble.id; draggingIsBubble = true
+                    dragStartCanvas = pt; dragObjOriginX = hitBubble.x; dragObjOriginY = hitBubble.y
+                    viewModel.selectBubble(hitBubble.id)
+                    return
+                }
+                val hitText = pg.textObjects.lastOrNull { t ->
+                    pt.x in (t.x - t.width * 0.5f)..(t.x + t.width * 0.5f) &&
+                        pt.y in (t.y - 80f)..(t.y + 80f)
+                }
+                if (hitText != null) {
+                    draggingObjectId = hitText.id; draggingIsBubble = false
+                    dragStartCanvas = pt; dragObjOriginX = hitText.x; dragObjOriginY = hitText.y
+                    viewModel.selectText(hitText.id)
+                } else {
+                    prevFocusX = event.x; prevFocusY = event.y
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val id = draggingObjectId
+                val s = dragStartCanvas
+                if (id != null && s != null) {
+                    val nx = dragObjOriginX + (pt.x - s.x)
+                    val ny = dragObjOriginY + (pt.y - s.y)
+                    if (draggingIsBubble) viewModel.updateSpeechBubble(id) { it.copy(x = nx, y = ny) }
+                    else viewModel.updateTextObject(id) { it.copy(x = nx, y = ny) }
+                } else {
+                    panX += (event.x - prevFocusX)
+                    panY += (event.y - prevFocusY)
+                    prevFocusX = event.x; prevFocusY = event.y
+                    invalidate()
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                draggingObjectId = null
+                dragStartCanvas = null
+            }
+        }
+    }
+
+    private fun handlePanCanvas(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { prevFocusX = event.x; prevFocusY = event.y }
+            MotionEvent.ACTION_MOVE -> {
+                panX += (event.x - prevFocusX)
+                panY += (event.y - prevFocusY)
+                prevFocusX = event.x; prevFocusY = event.y
+                invalidate()
+            }
+        }
+    }
+
+    private fun selectPanelUnderPoint(pt: CanvasPoint, p: StudioProject, pg: MangaPage) {
+        val nx = pt.x / p.widthPx
+        val ny = pt.y / p.heightPx
+        val hit = pg.panels.firstOrNull { panel ->
+            val xs = panel.vertices.map { it.x }
+            val ys = panel.vertices.map { it.y }
+            nx in xs.min()..xs.max() && ny in ys.min()..ys.max()
+        }
+        viewModel.selectActivePanel(hit?.id)
+    }
+
+    override fun onDetachedFromWindow() {
+        cachedSceneBitmap?.let { if (!it.isRecycled) it.recycle() }
+        cachedSceneBitmap = null
+        cachedSceneCanvas = null
+        RenderCompositor.releaseScratchBuffers()
+        super.onDetachedFromWindow()
+    }
+}

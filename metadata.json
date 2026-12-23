@@ -1,0 +1,6 @@
+{
+  "name": "SNOWDRAW",
+  "description": "Professional manga and anime illustration studio with pressure-sensitive brushes, Hair Pencil, Shading engine, 10 erasers, layers, editable manga panels, custom brushes, fonts, speech bubbles, and chapter export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
