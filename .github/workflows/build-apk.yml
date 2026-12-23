@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -53,3 +56,21 @@ jobs:
           name: SNOWDRAW-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk SNOWDRAW.apk
+          TAG="latest"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" SNOWDRAW.apk --clobber
+          else
+            gh release create "$TAG" SNOWDRAW.apk \
+              --title "SNOWDRAW (${TAG})" \
+              --notes "Automated APK build from commit ${GITHUB_SHA::7}." \
+              --latest
+          fi
