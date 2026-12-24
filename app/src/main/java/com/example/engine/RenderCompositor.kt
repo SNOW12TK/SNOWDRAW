@@ -21,6 +21,7 @@ import com.example.model.BlendModeType
 import com.example.model.BrushPreset
 import com.example.model.BubbleStyle
 import com.example.model.CanvasBgMode
+import com.example.model.CharacterGuideConfig
 import com.example.model.GridType
 import com.example.model.GuideConfig
 import com.example.model.ImportedFont
@@ -110,6 +111,7 @@ object RenderCompositor {
         allBrushes: List<BrushPreset>,
         importedFonts: List<ImportedFont>,
         guides: GuideConfig? = null,
+        characterGuide: CharacterGuideConfig? = null,
         includeGuides: Boolean = false,
         includeTransparencyGrid: Boolean = true,
         transparentBgForExport: Boolean = false,
@@ -217,6 +219,9 @@ object RenderCompositor {
         // 6. Optional Non-Destructive Guides
         if (includeGuides && guides != null) {
             drawGuides(target, wf, hf, guides, page.orderIndex + 1)
+        }
+        if (includeGuides && characterGuide != null && characterGuide.enabled && !characterGuide.editModeOnCanvas) {
+            CharacterGuideEngine.drawCharacterGuide(target, wf, hf, characterGuide, showEditHandles = false)
         }
     }
 

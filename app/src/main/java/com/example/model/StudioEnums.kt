@@ -15,6 +15,7 @@ enum class InspectorTab(val label: String) {
     PANELS("Panels"),
     TEXT("Text"),
     GUIDES("Guides"),
+    CHARACTER("Character"),
     PAGES("Pages"),
     HISTORY("History")
 }
@@ -80,7 +81,8 @@ enum class EraserMode(val label: String, val summary: String) {
     PRECISION("Precision", "Ultra-fine tip for eyes & ink"),
     SELECTION("Selection", "Erases only inside selection"),
     AREA("Area", "Flood-erases enclosed colour area"),
-    TRANSPARENT_MODE("Transparent", "Turns active brush into eraser")
+    TRANSPARENT_MODE("Transparent", "Turns active brush into eraser"),
+    INSTANT_STROKE("Instant Erase", "Tap a line or circle to remove it cleanly")
 }
 
 enum class VectorEraserSubMode(val label: String) {
@@ -236,4 +238,34 @@ enum class TextAlignMode(val label: String) {
 enum class ToolbarSide(val label: String) {
     LEFT("Left"),
     RIGHT("Right")
+}
+
+enum class FaceGuideStyle(val label: String, val summary: String) {
+    SHONEN("Shonen", "Sharp balanced jaw"),
+    SHOJO("Shojo", "Soft slender chin"),
+    CHIBI("Chibi", "Cute round head"),
+    THREE_QUARTER_L("3/4 Left", "Turned left angle"),
+    THREE_QUARTER_R("3/4 Right", "Turned right angle"),
+    SIDE_PROFILE("Profile", "Side view guide")
+}
+
+enum class EyeGuideStyle(val label: String) {
+    NONE("Off"),
+    SHONEN("Sharp"),
+    SHOJO("Large"),
+    CALM("Narrow"),
+    CUTE("Round"),
+    DETERMINED("Fierce"),
+    CLOSED("Closed")
+}
+
+enum class HairGuideStyle(val label: String) {
+    NONE("Off"),
+    SPIKY("Spiky"),
+    BOB("Bob Cut"),
+    LONG_FLOW("Long Flow"),
+    SIDE_BANGS("Side Bangs"),
+    PONYTAIL("Ponytail"),
+    WAVY("Layered"),
+    TWIN_TAILS("Twin Tails")
 }

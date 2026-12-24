@@ -27,6 +27,7 @@ import com.example.data.RecentAssetEntity
 import com.example.data.SettingsStore
 import com.example.data.StudioDatabase
 import com.example.engine.BrushEngine
+import com.example.engine.CharacterGuideEngine
 import com.example.engine.EraserEngine
 import com.example.engine.ExportEngine
 import com.example.engine.ExportRequest
@@ -44,12 +45,15 @@ import com.example.model.BrushPreset
 import com.example.model.BubbleStyle
 import com.example.model.CanvasBgMode
 import com.example.model.CanvasPoint
+import com.example.model.CharacterGuideConfig
 import com.example.model.ColorPalette
 import com.example.model.EraserMode
 import com.example.model.EraserSettings
+import com.example.model.EyeGuideStyle
 import com.example.model.FillSettings
 import com.example.model.GradientSettings
 import com.example.model.GuideConfig
+import com.example.model.HairGuideStyle
 import com.example.model.HistoryItem
 import com.example.model.ImportedFont
 import com.example.model.InspectorTab
@@ -69,6 +73,7 @@ import com.example.model.StudioProject
 import com.example.model.StudioRoute
 import com.example.model.TextObject
 import com.example.model.ToolType
+import com.example.model.VectorEraserSubMode
 import com.example.model.VectorStroke
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -95,6 +100,8 @@ data class StudioUiState(
     val showColorPopup: Boolean = false,
     val showReferences: Boolean = true,
     val fullScreenCanvas: Boolean = false,
+    val pageLocked: Boolean = false,
+    val viewResetSignal: Int = 0,
     val inspectorOpen: Boolean = false,
     val activeInspectorTab: InspectorTab = InspectorTab.LAYERS,
     val project: StudioProject? = null,
@@ -752,11 +759,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         if (layer.type == LayerType.VECTOR) {
             val before = pg
-            val nextStrokes = if (isErasing && _ui.value.eraserSettings.mode == EraserMode.VECTOR) {
+            val isInstantErase = isErasing && !_ui.value.transparentColorMode && _ui.value.eraserSettings.mode == EraserMode.INSTANT_STROKE
+            val nextStrokes = if (isErasing && (_ui.value.eraserSettings.mode == EraserMode.VECTOR || isInstantErase)) {
                 EraserEngine.eraseVectorStrokes(
-                    pg.vectorStrokes, layerId, snappedPts,
-                    _ui.value.eraserSettings.sizePx,
-                    _ui.value.eraserSettings.vectorSubMode
+                    pg.vectorStrokes,
+                    layerId,
+                    snappedPts,
+                    if (isInstantErase) maxOf(16f, _ui.value.eraserSettings.sizePx * 0.7f) else _ui.value.eraserSettings.sizePx,
+                    if (isInstantErase) VectorEraserSubMode.WHOLE_STROKE else _ui.value.eraserSettings.vectorSubMode
                 )
             } else {
                 pg.vectorStrokes + mirroredLists.map { pts ->
@@ -772,9 +782,90 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
+            if (isInstantErase && nextStrokes.size == pg.vectorStrokes.size) {
+                return
+            }
             val after = pg.copy(vectorStrokes = nextStrokes)
-            pushHistory(HistorySnapshot.PageMetaDelta(if (isErasing) "Vector Erase" else "${brush.name} Stroke", before, after))
+            pushHistory(
+                HistorySnapshot.PageMetaDelta(
+                    if (isInstantErase) "Instant Erase" else if (isErasing) "Vector Erase" else "${brush.name} Stroke",
+                    before,
+                    after
+                )
+            )
             replaceActivePage(after)
+            return
+        }
+
+        // Smart one-tap connected-stroke eraser on raster layers (removes a whole drawn line/circle cleanly!)
+        val isInstantRasterErase = isErasing && !_ui.value.transparentColorMode && _ui.value.eraserSettings.mode == EraserMode.INSTANT_STROKE
+        if (isInstantRasterErase) {
+            val bmp = layerBitmaps[layerId] ?: return
+            val effectiveClip = when {
+                panelClip != null && selClip != null -> Path(panelClip).apply { op(selClip, Path.Op.INTERSECT) }
+                panelClip != null -> panelClip
+                else -> selClip
+            }
+            val tapRadius = maxOf(14f, _ui.value.eraserSettings.sizePx * 0.55f).toInt().coerceIn(8, 36)
+            val tol = _ui.value.eraserSettings.areaTolerance.coerceIn(28, 120)
+            val pageId = pg.id
+            // Collect sparse tap points (single tap = 1 point; swipe = up to 6 spaced samples)
+            val sampleTargets = mutableListOf<CanvasPoint>()
+            mirroredLists.forEach { pts ->
+                pts.forEach { p ->
+                    if (sampleTargets.size < 6 && sampleTargets.none { prev ->
+                            kotlin.math.hypot(p.x - prev.x, p.y - prev.y) < maxOf(24f, tapRadius * 1.2f)
+                        }
+                    ) {
+                        sampleTargets.add(p)
+                    }
+                }
+            }
+            viewModelScope.launch(Dispatchers.Default) {
+                var erasedAny = false
+                var abortedTooLarge = false
+                for (pt in sampleTargets) {
+                    val outcome = FillAndSelectionEngine.instantEraseStroke(
+                        target = bmp,
+                        tapX = pt.x.toInt(),
+                        tapY = pt.y.toInt(),
+                        tapRadiusPx = tapRadius,
+                        tolerance = tol,
+                        clipPath = effectiveClip
+                    )
+                    when (outcome) {
+                        is FillAndSelectionEngine.InstantEraseResult.Erased -> {
+                            erasedAny = true
+                            withContext(Dispatchers.Main) {
+                                pushHistory(
+                                    HistorySnapshot.BitmapDelta(
+                                        label = "Instant Erase",
+                                        pageId = pageId,
+                                        layerId = layerId,
+                                        before = outcome.beforePatch,
+                                        after = outcome.afterPatch,
+                                        offsetX = outcome.offsetX,
+                                        offsetY = outcome.offsetY,
+                                        isFullReplace = false
+                                    )
+                                )
+                            }
+                        }
+                        FillAndSelectionEngine.InstantEraseResult.TooLargeSafetyAbort -> {
+                            abortedTooLarge = true
+                        }
+                        FillAndSelectionEngine.InstantEraseResult.NoInkHit -> Unit
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    if (erasedAny) {
+                        bumpRevision()
+                        markDirty()
+                    } else if (abortedTooLarge) {
+                        _ui.update { it.copy(toastMessage = "Region too large — use Area Eraser for full fills") }
+                    }
+                }
+            }
             return
         }
 
@@ -1468,11 +1559,138 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         markDirty()
     }
 
+    // ─── CHARACTER CONSTRUCTION GUIDE (Face, Auto-Fit Eyes, Hair Outlines) ───
+    fun updateCharacterGuide(transform: (CharacterGuideConfig) -> CharacterGuideConfig) {
+        val proj = _ui.value.project ?: return
+        val next = transform(proj.characterGuide)
+        _ui.update { it.copy(project = proj.copy(characterGuide = next), canvasRevision = it.canvasRevision + 1) }
+        markDirty()
+    }
+
+    fun setCharacterGuideTransform(cxNorm: Float, cyNorm: Float, scaleNorm: Float, rotDeg: Float) {
+        updateCharacterGuide {
+            it.copy(
+                centerX = cxNorm.coerceIn(0.05f, 0.95f),
+                centerY = cyNorm.coerceIn(0.05f, 0.95f),
+                scale = scaleNorm.coerceIn(0.14f, 1.25f),
+                rotationDeg = rotDeg
+            )
+        }
+    }
+
+    fun autoFitEyesToFace() {
+        updateCharacterGuide { cur ->
+            val eye = if (cur.eyeStyle == EyeGuideStyle.NONE) EyeGuideStyle.SHONEN else cur.eyeStyle
+            cur.copy(
+                enabled = true,
+                eyeStyle = eye,
+                eyesLockedToFace = true,
+                eyeCenterX = cur.centerX,
+                eyeCenterY = cur.centerY,
+                eyeBaseScale = cur.scale,
+                eyeBaseRotDeg = cur.rotationDeg,
+                eyeOffsetY = 0f
+            )
+        }
+        _ui.update { it.copy(toastMessage = "Eyes auto-fitted to face guide") }
+    }
+
+    fun autoDetectFaceFromDrawing() {
+        val proj = _ui.value.project ?: return
+        val layerId = _ui.value.activeLayerId
+        val bmp = layerId?.let { layerBitmaps[it] }
+        if (bmp == null || bmp.isRecycled) {
+            if (proj.characterGuide.enabled) {
+                autoFitEyesToFace()
+            } else {
+                _ui.update { it.copy(toastMessage = "Sketch a head circle first, or turn on Face Guide") }
+            }
+            return
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            val detected = CharacterGuideEngine.autoDetectFaceOnBitmap(bmp)
+            withContext(Dispatchers.Main) {
+                if (detected == null) {
+                    if (proj.characterGuide.enabled) {
+                        autoFitEyesToFace()
+                    } else {
+                        _ui.update { it.copy(toastMessage = "No sketch found on active layer — draw a head circle first") }
+                    }
+                    return@withContext
+                }
+                updateCharacterGuide { cur ->
+                    cur.copy(
+                        enabled = true,
+                        centerX = detected.centerXNorm,
+                        centerY = detected.centerYNorm,
+                        scale = detected.headScaleNorm,
+                        eyeStyle = if (cur.eyeStyle == EyeGuideStyle.NONE) EyeGuideStyle.SHONEN else cur.eyeStyle,
+                        eyesLockedToFace = true,
+                        eyeCenterX = detected.centerXNorm,
+                        eyeCenterY = detected.centerYNorm,
+                        eyeBaseScale = detected.headScaleNorm,
+                        eyeBaseRotDeg = cur.rotationDeg,
+                        eyeOffsetY = detected.suggestedEyeOffsetY
+                    )
+                }
+                _ui.update { it.copy(toastMessage = "Face detected — eyes aligned to your sketch!") }
+            }
+        }
+    }
+
+    fun stampCharacterGuideToLayer() {
+        val proj = _ui.value.project ?: return
+        val pg = activePage ?: return
+        val cfg = proj.characterGuide
+        if (!cfg.enabled) return
+        val layerId = _ui.value.activeLayerId ?: return
+        val layer = pg.layers.firstOrNull { it.id == layerId } ?: return
+        if (layer.locked || layer.type == LayerType.VECTOR || layer.type == LayerType.GROUP) {
+            _ui.update { it.copy(toastMessage = "Select an unlocked raster/sketch layer to stamp") }
+            return
+        }
+        val bmp = layerBitmaps.getOrPut(layerId) { createBlankBitmap(proj.widthPx, proj.heightPx) }
+        val before = bmp.copy(Bitmap.Config.ARGB_8888, false)
+        CharacterGuideEngine.stampToBitmap(bmp, cfg)
+        val after = bmp.copy(Bitmap.Config.ARGB_8888, false)
+        pushHistory(
+            HistorySnapshot.BitmapDelta(
+                label = "Stamp Character Guide",
+                pageId = pg.id,
+                layerId = layerId,
+                before = before,
+                after = after,
+                isFullReplace = true
+            )
+        )
+        updateCharacterGuide { it.copy(enabled = false, editModeOnCanvas = false) }
+        _ui.update { it.copy(toastMessage = "Character outline stamped to ${layer.name}") }
+    }
+
+    fun togglePageLock() = _ui.update {
+        val next = !it.pageLocked
+        it.copy(
+            pageLocked = next,
+            toastMessage = if (next) "Page locked — canvas won't move" else "Page unlocked"
+        )
+    }
+
     fun setZoom(percent: Float) = _ui.update { it.copy(zoomPercent = percent.coerceIn(10f, 1600f)) }
     fun setRotation(deg: Float) = _ui.update { it.copy(canvasRotationDeg = deg) }
+    fun setViewTransform(zoomPercent: Float, rotationDeg: Float) = _ui.update {
+        it.copy(zoomPercent = zoomPercent.coerceIn(10f, 1600f), canvasRotationDeg = rotationDeg)
+    }
     fun toggleFlipH() = _ui.update { it.copy(canvasFlipH = !it.canvasFlipH) }
     fun toggleFlipV() = _ui.update { it.copy(canvasFlipV = !it.canvasFlipV) }
-    fun resetView() = _ui.update { it.copy(zoomPercent = 100f, canvasRotationDeg = 0f, canvasFlipH = false, canvasFlipV = false) }
+    fun resetView() = _ui.update {
+        it.copy(
+            zoomPercent = 100f,
+            canvasRotationDeg = 0f,
+            canvasFlipH = false,
+            canvasFlipV = false,
+            viewResetSignal = it.viewResetSignal + 1
+        )
+    }
 
     // ─── UNDO / REDO ───
     fun undo() {

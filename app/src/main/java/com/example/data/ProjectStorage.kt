@@ -11,8 +11,12 @@ import com.example.model.BrushPreset
 import com.example.model.BubbleStyle
 import com.example.model.CanvasBgMode
 import com.example.model.CanvasPoint
+import com.example.model.CharacterGuideConfig
+import com.example.model.EyeGuideStyle
+import com.example.model.FaceGuideStyle
 import com.example.model.GridType
 import com.example.model.GuideConfig
+import com.example.model.HairGuideStyle
 import com.example.model.LayerMeta
 import com.example.model.LayerType
 import com.example.model.MangaPage
@@ -279,6 +283,7 @@ class ProjectStorage(private val context: Context) {
         put("recentColors", JSONArray().apply { p.recentColors.forEach { put(it) } })
         put("favoriteColors", JSONArray().apply { p.favoriteColors.forEach { put(it) } })
         put("guides", serializeGuides(p.guides))
+        put("characterGuide", serializeCharacterGuide(p.characterGuide))
         put("references", JSONArray().apply { p.references.forEach { put(serializeRef(it)) } })
         put("pages", JSONArray().apply { p.pages.forEach { put(serializePage(it)) } })
     }
@@ -312,6 +317,33 @@ class ProjectStorage(private val context: Context) {
         put("bleedMarginPx", g.bleedMarginPx.toDouble())
         put("safeMarginPx", g.safeMarginPx.toDouble())
         put("showPageNumber", g.showPageNumber)
+    }
+
+    private fun serializeCharacterGuide(c: CharacterGuideConfig): JSONObject = JSONObject().apply {
+        put("enabled", c.enabled)
+        put("faceStyle", c.faceStyle.name)
+        put("centerX", c.centerX.toDouble())
+        put("centerY", c.centerY.toDouble())
+        put("scale", c.scale.toDouble())
+        put("rotationDeg", c.rotationDeg.toDouble())
+        put("opacity", c.opacity.toDouble())
+        put("colorArgb", c.colorArgb)
+        put("locked", c.locked)
+        put("showFaceOutline", c.showFaceOutline)
+        put("showConstructionLines", c.showConstructionLines)
+        put("eyeStyle", c.eyeStyle.name)
+        put("eyesLockedToFace", c.eyesLockedToFace)
+        put("eyeScale", c.eyeScale.toDouble())
+        put("eyeSpacing", c.eyeSpacing.toDouble())
+        put("eyeOffsetY", c.eyeOffsetY.toDouble())
+        put("eyeTiltDeg", c.eyeTiltDeg.toDouble())
+        put("eyeCenterX", c.eyeCenterX.toDouble())
+        put("eyeCenterY", c.eyeCenterY.toDouble())
+        put("eyeBaseScale", c.eyeBaseScale.toDouble())
+        put("eyeBaseRotDeg", c.eyeBaseRotDeg.toDouble())
+        put("hairStyle", c.hairStyle.name)
+        put("hairScale", c.hairScale.toDouble())
+        put("hairOffsetY", c.hairOffsetY.toDouble())
     }
 
     private fun serializeRef(r: ReferenceImage): JSONObject = JSONObject().apply {
@@ -469,6 +501,7 @@ class ProjectStorage(private val context: Context) {
             recentColors = buildList { if (recentArr != null) for (i in 0 until recentArr.length()) add(recentArr.getLong(i)) },
             favoriteColors = buildList { if (favArr != null) for (i in 0 until favArr.length()) add(favArr.getLong(i)) },
             guides = o.optJSONObject("guides")?.let { deserializeGuides(it) } ?: GuideConfig(),
+            characterGuide = o.optJSONObject("characterGuide")?.let { deserializeCharacterGuide(it) } ?: CharacterGuideConfig(),
             references = buildList { if (refArr != null) for (i in 0 until refArr.length()) add(deserializeRef(refArr.getJSONObject(i))) },
             pages = buildList { if (pageArr != null) for (i in 0 until pageArr.length()) add(deserializePage(pageArr.getJSONObject(i))) }
         )
@@ -503,6 +536,34 @@ class ProjectStorage(private val context: Context) {
         bleedMarginPx = g.optDouble("bleedMarginPx", 36.0).toFloat(),
         safeMarginPx = g.optDouble("safeMarginPx", 64.0).toFloat(),
         showPageNumber = g.optBoolean("showPageNumber", false)
+    )
+
+    private fun deserializeCharacterGuide(c: JSONObject): CharacterGuideConfig = CharacterGuideConfig(
+        enabled = c.optBoolean("enabled", false),
+        faceStyle = enumOr(c.optString("faceStyle"), FaceGuideStyle.SHONEN),
+        centerX = c.optDouble("centerX", 0.5).toFloat(),
+        centerY = c.optDouble("centerY", 0.44).toFloat(),
+        scale = c.optDouble("scale", 0.44).toFloat(),
+        rotationDeg = c.optDouble("rotationDeg", 0.0).toFloat(),
+        opacity = c.optDouble("opacity", 0.72).toFloat(),
+        colorArgb = c.optLong("colorArgb", 0xFF2EA8FFL),
+        locked = c.optBoolean("locked", false),
+        editModeOnCanvas = false,
+        showFaceOutline = c.optBoolean("showFaceOutline", true),
+        showConstructionLines = c.optBoolean("showConstructionLines", true),
+        eyeStyle = enumOr(c.optString("eyeStyle"), EyeGuideStyle.NONE),
+        eyesLockedToFace = c.optBoolean("eyesLockedToFace", true),
+        eyeScale = c.optDouble("eyeScale", 1.0).toFloat(),
+        eyeSpacing = c.optDouble("eyeSpacing", 1.0).toFloat(),
+        eyeOffsetY = c.optDouble("eyeOffsetY", 0.0).toFloat(),
+        eyeTiltDeg = c.optDouble("eyeTiltDeg", 0.0).toFloat(),
+        eyeCenterX = c.optDouble("eyeCenterX", 0.5).toFloat(),
+        eyeCenterY = c.optDouble("eyeCenterY", 0.46).toFloat(),
+        eyeBaseScale = c.optDouble("eyeBaseScale", 0.44).toFloat(),
+        eyeBaseRotDeg = c.optDouble("eyeBaseRotDeg", 0.0).toFloat(),
+        hairStyle = enumOr(c.optString("hairStyle"), HairGuideStyle.NONE),
+        hairScale = c.optDouble("hairScale", 1.0).toFloat(),
+        hairOffsetY = c.optDouble("hairOffsetY", 0.0).toFloat()
     )
 
     private fun deserializeRef(r: JSONObject): ReferenceImage = ReferenceImage(

@@ -15,11 +15,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.engine.BrushEngine
+import com.example.engine.CharacterGuideEngine
 import com.example.engine.GuideEngine
 import com.example.engine.RenderCompositor
 import com.example.model.AppSettings
 import com.example.model.BrushPreset
 import com.example.model.CanvasPoint
+import com.example.model.EraserMode
 import com.example.model.EraserSettings
 import com.example.model.ImportedFont
 import com.example.model.MangaPage
@@ -27,10 +29,13 @@ import com.example.model.SelectionMode
 import com.example.model.StudioProject
 import com.example.model.ToolType
 import com.example.viewmodel.StudioViewModel
+import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 @Composable
 fun DrawingCanvasView(
@@ -52,6 +57,8 @@ fun DrawingCanvasView(
     rotationDeg: Float,
     flipH: Boolean,
     flipV: Boolean,
+    pageLocked: Boolean,
+    viewResetSignal: Int,
     canvasRevision: Int,
     settings: AppSettings,
     viewModel: StudioViewModel,
@@ -82,6 +89,8 @@ fun DrawingCanvasView(
                 rotationDeg = rotationDeg,
                 flipH = flipH,
                 flipV = flipV,
+                pageLocked = pageLocked,
+                viewResetSignal = viewResetSignal,
                 revision = canvasRevision,
                 settings = settings
             )
@@ -126,6 +135,8 @@ private class StudioCanvasSurfaceView(
     private var rotationDeg: Float = 0f
     private var flipH: Boolean = false
     private var flipV: Boolean = false
+    private var pageLocked: Boolean = false
+    private var lastViewResetSignal: Int = 0
     private var settings: AppSettings = AppSettings()
 
     // Cached offscreen scene bitmap (eliminates full-layer recompositing during live strokes!)
@@ -165,6 +176,22 @@ private class StudioCanvasSurfaceView(
     private var draggingIsBubble: Boolean = false
     private var dragObjOriginX = 0f
     private var dragObjOriginY = 0f
+
+    // Live Character Guide interactive transform state (120fps finger move & pinch-resize)
+    private var isEditingCharGuide = false
+    private var charDragMode = 0 // 0=none, 1=move, 2=corner resize/rotate
+    private var liveCharCx = 0.5f
+    private var liveCharCy = 0.44f
+    private var liveCharScale = 0.44f
+    private var liveCharRot = 0f
+    private var charDragStartX = 0f
+    private var charDragStartY = 0f
+    private var charOriginCx = 0.5f
+    private var charOriginCy = 0.44f
+    private var charOriginDist = 1f
+    private var charOriginScale = 0.44f
+    private var charOriginAngle = 0f
+    private var charOriginRot = 0f
 
     // Reusable paints
     private val bgPaint = Paint().apply { color = Color.parseColor("#0D0E13") }
@@ -208,6 +235,8 @@ private class StudioCanvasSurfaceView(
         rotationDeg: Float,
         flipH: Boolean,
         flipV: Boolean,
+        pageLocked: Boolean,
+        viewResetSignal: Int,
         revision: Int,
         settings: AppSettings
     ) {
@@ -225,8 +254,17 @@ private class StudioCanvasSurfaceView(
         this.selectionMode = selectionMode
         this.selectionRect = selectionRect
         this.selectionPathPoints = selectionPathPoints
-        this.zoomScale = (zoomPercent / 100f).coerceIn(0.1f, 16f)
-        this.rotationDeg = rotationDeg
+        this.pageLocked = pageLocked
+        if (viewResetSignal != lastViewResetSignal) {
+            lastViewResetSignal = viewResetSignal
+            panX = 0f
+            panY = 0f
+            zoomScale = (zoomPercent / 100f).coerceIn(0.15f, 12f)
+            this.rotationDeg = rotationDeg
+        } else if (!isMultiTouch) {
+            this.zoomScale = (zoomPercent / 100f).coerceIn(0.15f, 12f)
+            this.rotationDeg = rotationDeg
+        }
         this.flipH = flipH
         this.flipV = flipV
         this.settings = settings
@@ -235,6 +273,13 @@ private class StudioCanvasSurfaceView(
             cachedRevision = revision
             cachedPageId = page.id
             sceneDirty = true
+        }
+        if (!isEditingCharGuide) {
+            val cg = project.characterGuide
+            liveCharCx = cg.centerX
+            liveCharCy = cg.centerY
+            liveCharScale = cg.scale
+            liveCharRot = cg.rotationDeg
         }
         invalidate()
     }
@@ -265,6 +310,7 @@ private class StudioCanvasSurfaceView(
             allBrushes = allBrushes,
             importedFonts = importedFonts,
             guides = p.guides,
+            characterGuide = p.characterGuide,
             includeGuides = true,
             includeTransparencyGrid = true,
             transparentBgForExport = false,
@@ -274,18 +320,44 @@ private class StudioCanvasSurfaceView(
         sceneDirty = false
     }
 
-    private fun updateMatrices() {
-        val p = project ?: return
+    private fun clampPan(p: StudioProject) {
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 1f || vh <= 1f) return
+        val fitScale = min(vw / p.widthPx.toFloat(), vh / p.heightPx.toFloat()) * 0.90f
+        val s = fitScale * zoomScale
+        val rad = Math.toRadians(rotationDeg.toDouble())
+        val ca = abs(cos(rad)).toFloat()
+        val sa = abs(sin(rad)).toFloat()
+        val hw = p.widthPx * 0.5f * s
+        val hh = p.heightPx * 0.5f * s
+        val extX = hw * ca + hh * sa
+        val extY = hw * sa + hh * ca
+        // Keep the entire page inside the touchable viewport when zoomed out,
+        // and prevent pulling the page past 85% off-screen when zoomed in.
+        val boundX = if (extX <= vw * 0.5f) (vw * 0.5f - extX) else (extX - vw * 0.15f)
+        val boundY = if (extY <= vh * 0.5f) (vh * 0.5f - extY) else (extY - vh * 0.15f)
+        panX = panX.coerceIn(-boundX, boundX)
+        panY = panY.coerceIn(-boundY, boundY)
+    }
+
+    private fun buildCanvasMatrix(p: StudioProject, outMatrix: Matrix, px: Float, py: Float) {
         val vw = width.toFloat().coerceAtLeast(1f)
         val vh = height.toFloat().coerceAtLeast(1f)
         val fitScale = min(vw / p.widthPx.toFloat(), vh / p.heightPx.toFloat()) * 0.90f
         val totalScale = fitScale * zoomScale
 
-        canvasToView.reset()
-        canvasToView.postTranslate(-p.widthPx * 0.5f, -p.heightPx * 0.5f)
-        canvasToView.postScale(totalScale * if (flipH) -1f else 1f, totalScale * if (flipV) -1f else 1f)
-        canvasToView.postRotate(rotationDeg)
-        canvasToView.postTranslate(vw * 0.5f + panX, vh * 0.5f + panY)
+        outMatrix.reset()
+        outMatrix.postTranslate(-p.widthPx * 0.5f, -p.heightPx * 0.5f)
+        outMatrix.postScale(totalScale * if (flipH) -1f else 1f, totalScale * if (flipV) -1f else 1f)
+        outMatrix.postRotate(rotationDeg)
+        outMatrix.postTranslate(vw * 0.5f + px, vh * 0.5f + py)
+    }
+
+    private fun updateMatrices() {
+        val p = project ?: return
+        clampPan(p)
+        buildCanvasMatrix(p, canvasToView, panX, panY)
         canvasToView.invert(viewToCanvas)
     }
 
@@ -337,7 +409,14 @@ private class StudioCanvasSurfaceView(
                 }
             } else if (isErase) {
                 val last = activeStroke.last()
-                canvas.drawCircle(last.x, last.y, max(4f, eraserSettings.sizePx * 0.5f), eraserCursorPaint)
+                if (!transparentColorMode && eraserSettings.mode == EraserMode.INSTANT_STROKE) {
+                    val r = max(14f, eraserSettings.sizePx * 0.55f)
+                    canvas.drawCircle(last.x, last.y, r, gradPreviewPaint)
+                    canvas.drawLine(last.x - r * 0.45f, last.y, last.x + r * 0.45f, last.y, gradPreviewPaint)
+                    canvas.drawLine(last.x, last.y - r * 0.45f, last.x, last.y + r * 0.45f, gradPreviewPaint)
+                } else {
+                    canvas.drawCircle(last.x, last.y, max(4f, eraserSettings.sizePx * 0.5f), eraserCursorPaint)
+                }
             }
             if (ss >= 0) canvas.restoreToCount(ss)
             if (sp >= 0) canvas.restoreToCount(sp)
@@ -377,6 +456,24 @@ private class StudioCanvasSurfaceView(
             else canvas.drawRect(tempRect, antsPaint)
         }
 
+        // Live interactive Character Construction Guide overlay when in Move & Resize mode
+        val cg = p.characterGuide
+        if (cg.enabled && cg.editModeOnCanvas) {
+            val liveCfg = cg.copy(
+                centerX = liveCharCx,
+                centerY = liveCharCy,
+                scale = liveCharScale,
+                rotationDeg = liveCharRot
+            )
+            CharacterGuideEngine.drawCharacterGuide(
+                canvas = canvas,
+                canvasW = p.widthPx.toFloat(),
+                canvasH = p.heightPx.toFloat(),
+                cfg = liveCfg,
+                showEditHandles = true
+            )
+        }
+
         canvas.restore()
     }
 
@@ -385,11 +482,20 @@ private class StudioCanvasSurfaceView(
         val pg = page ?: return false
         updateMatrices()
 
+        val cg = p.characterGuide
+        val editingChar = cg.enabled && cg.editModeOnCanvas && !cg.locked
+
         if (event.pointerCount >= 2) {
             if (!isMultiTouch) {
                 isMultiTouch = true
                 activeStroke.clear()
+                strokePanelClip = null
+                strokeSelClip = null
                 dragStartCanvas = null
+                dragCurCanvas = null
+                draggingObjectId = null
+                charDragMode = 0
+                if (editingChar) isEditingCharGuide = true
                 multiTouchStartMs = System.currentTimeMillis()
                 multiTouchMoved = false
                 prevFocusX = (event.getX(0) + event.getX(1)) * 0.5f
@@ -404,32 +510,128 @@ private class StudioCanvasSurfaceView(
                 val fy = (event.getY(0) + event.getY(1)) * 0.5f
                 val span = max(10f, hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0)))
                 val angle = Math.toDegrees(atan2((event.getY(1) - event.getY(0)).toDouble(), (event.getX(1) - event.getX(0)).toDouble())).toFloat()
-                if (hypot(fx - prevFocusX, fy - prevFocusY) > 4f || kotlin.math.abs(span - prevSpan) > 4f) {
+                if (hypot(fx - prevFocusX, fy - prevFocusY) > 4f || abs(span - prevSpan) > 4f) {
                     multiTouchMoved = true
                 }
-                panX += (fx - prevFocusX)
-                panY += (fy - prevFocusY)
-                val nextZoom = (zoomScale * (span / prevSpan)).coerceIn(0.15f, 12f)
-                val dAngle = angle - prevAngle
-                if (kotlin.math.abs(dAngle) < 35f) {
-                    viewModel.setRotation(rotationDeg + dAngle)
+                if (editingChar) {
+                    // Pinch with 2 fingers directly moves, resizes, and rotates the Character Guide!
+                    val prevCanvas = toCanvasPoint(prevFocusX, prevFocusY, 1f)
+                    val curCanvas = toCanvasPoint(fx, fy, 1f)
+                    liveCharCx = (liveCharCx + (curCanvas.x - prevCanvas.x) / p.widthPx.toFloat()).coerceIn(0.05f, 0.95f)
+                    liveCharCy = (liveCharCy + (curCanvas.y - prevCanvas.y) / p.heightPx.toFloat()).coerceIn(0.05f, 0.95f)
+                    liveCharScale = (liveCharScale * (span / prevSpan)).coerceIn(0.14f, 1.25f)
+                    val dAngle = angle - prevAngle
+                    if (abs(dAngle) < 35f) {
+                        liveCharRot += dAngle
+                    }
+                } else if (!pageLocked) {
+                    // 1) Remember the exact canvas coordinate under the previous pinch midpoint
+                    mapPointBuf[0] = prevFocusX
+                    mapPointBuf[1] = prevFocusY
+                    viewToCanvas.mapPoints(mapPointBuf)
+                    val anchorCanvasX = mapPointBuf[0]
+                    val anchorCanvasY = mapPointBuf[1]
+
+                    // 2) Update local zoom & rotation immediately (zero Compose recomposition lag!)
+                    zoomScale = (zoomScale * (span / prevSpan)).coerceIn(0.15f, 12f)
+                    val dAngle = angle - prevAngle
+                    if (abs(dAngle) < 35f) {
+                        rotationDeg += dAngle
+                    }
+
+                    // 3) Solve panX/panY so that anchored canvas point stays pinned under the new finger midpoint
+                    buildCanvasMatrix(p, canvasToView, 0f, 0f)
+                    mapPointBuf[0] = anchorCanvasX
+                    mapPointBuf[1] = anchorCanvasY
+                    canvasToView.mapPoints(mapPointBuf)
+                    panX = fx - mapPointBuf[0]
+                    panY = fy - mapPointBuf[1]
+                    clampPan(p)
                 }
-                viewModel.setZoom(nextZoom * 100f)
                 prevFocusX = fx; prevFocusY = fy; prevSpan = span; prevAngle = angle
+                invalidate()
+            } else if (event.actionMasked == MotionEvent.ACTION_POINTER_UP && event.pointerCount == 2) {
+                val remainingIdx = if (event.actionIndex == 0) 1 else 0
+                prevFocusX = event.getX(remainingIdx)
+                prevFocusY = event.getY(remainingIdx)
+            }
+            return true
+        }
+
+        if (isMultiTouch) {
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                val elapsed = System.currentTimeMillis() - multiTouchStartMs
+                if (!multiTouchMoved && elapsed < 260L) {
+                    if (maxPointersInGesture == 2 && settings.twoFingerTapUndo) viewModel.undo()
+                    else if (maxPointersInGesture >= 3 && settings.threeFingerTapRedo) viewModel.redo()
+                }
+                if (isEditingCharGuide) {
+                    if (multiTouchMoved) {
+                        viewModel.setCharacterGuideTransform(liveCharCx, liveCharCy, liveCharScale, liveCharRot)
+                    }
+                    isEditingCharGuide = false
+                } else if (!pageLocked && multiTouchMoved) {
+                    viewModel.setViewTransform(zoomScale * 100f, rotationDeg)
+                }
+                isMultiTouch = false
+                maxPointersInGesture = 0
+                multiTouchMoved = false
                 invalidate()
             }
             return true
         }
 
-        if (event.actionMasked == MotionEvent.ACTION_UP && isMultiTouch) {
-            val elapsed = System.currentTimeMillis() - multiTouchStartMs
-            if (!multiTouchMoved && elapsed < 260L) {
-                if (maxPointersInGesture == 2 && settings.twoFingerTapUndo) viewModel.undo()
-                else if (maxPointersInGesture >= 3 && settings.threeFingerTapRedo) viewModel.redo()
+        // Single-finger interactive Move / Resize / Rotate for Character Face Guide
+        if (editingChar) {
+            val pt = toCanvasPoint(event.x, event.y, 1f)
+            val wf = p.widthPx.toFloat()
+            val hf = p.heightPx.toFloat()
+            val cxPx = liveCharCx * wf
+            val cyPx = liveCharCy * hf
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    isEditingCharGuide = true
+                    val liveCfg = cg.copy(centerX = liveCharCx, centerY = liveCharCy, scale = liveCharScale, rotationDeg = liveCharRot)
+                    val hitRadius = max(56f, CharacterGuideEngine.headRadiusPx(liveCfg, wf, hf) * 0.42f)
+                    if (CharacterGuideEngine.isPointNearResizeHandle(pt.x, pt.y, liveCfg, wf, hf, hitRadius)) {
+                        charDragMode = 2
+                        charOriginDist = max(20f, hypot(pt.x - cxPx, pt.y - cyPx))
+                        charOriginScale = liveCharScale
+                        charOriginAngle = Math.toDegrees(atan2((pt.y - cyPx).toDouble(), (pt.x - cxPx).toDouble())).toFloat()
+                        charOriginRot = liveCharRot
+                    } else {
+                        charDragMode = 1
+                        charDragStartX = pt.x
+                        charDragStartY = pt.y
+                        charOriginCx = liveCharCx
+                        charOriginCy = liveCharCy
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (charDragMode == 1) {
+                        liveCharCx = (charOriginCx + (pt.x - charDragStartX) / wf).coerceIn(0.05f, 0.95f)
+                        liveCharCy = (charOriginCy + (pt.y - charDragStartY) / hf).coerceIn(0.05f, 0.95f)
+                        invalidate()
+                    } else if (charDragMode == 2) {
+                        val curDist = max(20f, hypot(pt.x - cxPx, pt.y - cyPx))
+                        liveCharScale = (charOriginScale * (curDist / charOriginDist)).coerceIn(0.14f, 1.25f)
+                        val curAngle = Math.toDegrees(atan2((pt.y - cyPx).toDouble(), (pt.x - cxPx).toDouble())).toFloat()
+                        var delta = curAngle - charOriginAngle
+                        while (delta > 180f) delta -= 360f
+                        while (delta < -180f) delta += 360f
+                        liveCharRot = charOriginRot + delta
+                        invalidate()
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (charDragMode != 0) {
+                        viewModel.setCharacterGuideTransform(liveCharCx, liveCharCy, liveCharScale, liveCharRot)
+                    }
+                    charDragMode = 0
+                    isEditingCharGuide = false
+                    invalidate()
+                }
             }
-            isMultiTouch = false
-            maxPointersInGesture = 0
-            invalidate()
             return true
         }
 
@@ -582,9 +784,10 @@ private class StudioCanvasSurfaceView(
                     val ny = dragObjOriginY + (pt.y - s.y)
                     if (draggingIsBubble) viewModel.updateSpeechBubble(id) { it.copy(x = nx, y = ny) }
                     else viewModel.updateTextObject(id) { it.copy(x = nx, y = ny) }
-                } else {
+                } else if (!pageLocked) {
                     panX += (event.x - prevFocusX)
                     panY += (event.y - prevFocusY)
+                    project?.let { clampPan(it) }
                     prevFocusX = event.x; prevFocusY = event.y
                     invalidate()
                 }
@@ -597,11 +800,13 @@ private class StudioCanvasSurfaceView(
     }
 
     private fun handlePanCanvas(event: MotionEvent) {
+        if (pageLocked) return
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> { prevFocusX = event.x; prevFocusY = event.y }
             MotionEvent.ACTION_MOVE -> {
                 panX += (event.x - prevFocusX)
                 panY += (event.y - prevFocusY)
+                project?.let { clampPan(it) }
                 prevFocusX = event.x; prevFocusY = event.y
                 invalidate()
             }

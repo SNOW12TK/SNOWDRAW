@@ -58,6 +58,8 @@ import androidx.compose.material.icons.filled.Gradient
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
@@ -70,6 +72,8 @@ import androidx.compose.material.icons.filled.Straighten
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Transform
 import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -114,6 +118,7 @@ import com.example.model.StudioRoute
 import com.example.model.ToolType
 import com.example.model.ToolbarSide
 import com.example.ui.panels.BrushSettingsPanel
+import com.example.ui.panels.CharacterGuidePanel
 import com.example.ui.panels.ColorStudioPanel
 import com.example.ui.panels.FloatingReferenceCard
 import com.example.ui.panels.GuidesPanel
@@ -248,8 +253,21 @@ fun WorkspaceScreen(
                         IconButton(onClick = { refImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) {
                             Icon(Icons.Filled.PhotoLibrary, contentDescription = "Add reference image")
                         }
-                        IconButton(onClick = { viewModel.toggleFullScreen() }) {
-                            Icon(Icons.Filled.Fullscreen, contentDescription = "Full-screen canvas")
+                        IconButton(
+                            onClick = { viewModel.togglePageLock() },
+                            modifier = Modifier.testTag("lock_page_btn")
+                        ) {
+                            Icon(
+                                if (ui.pageLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
+                                contentDescription = if (ui.pageLocked) "Unlock page" else "Lock page",
+                                tint = if (ui.pageLocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = { viewModel.toggleFullScreen() },
+                            modifier = Modifier.testTag("hide_tools_btn")
+                        ) {
+                            Icon(Icons.Filled.VisibilityOff, contentDescription = "Hide tools")
                         }
                         IconButton(onClick = { viewModel.navigate(StudioRoute.EXPORT_STUDIO) }, modifier = Modifier.testTag("export_btn")) {
                             Icon(Icons.Filled.FileDownload, contentDescription = "Export artwork")
@@ -310,6 +328,8 @@ fun WorkspaceScreen(
                             rotationDeg = ui.canvasRotationDeg,
                             flipH = ui.canvasFlipH,
                             flipV = ui.canvasFlipV,
+                            pageLocked = ui.pageLocked,
+                            viewResetSignal = ui.viewResetSignal,
                             canvasRevision = ui.canvasRevision,
                             settings = settings,
                             viewModel = viewModel,
@@ -345,6 +365,13 @@ fun WorkspaceScreen(
                                         text = "CLIP ON",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                if (ui.pageLocked) {
+                                    Text(
+                                        text = "LOCKED",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioWarning
                                     )
                                 }
                             }
@@ -387,21 +414,71 @@ fun WorkspaceScreen(
                             }
                         }
 
-                        // Full-screen exit button
+                        // Floating Lock + Show Tools controls when tools are hidden
                         if (ui.fullScreenCanvas) {
-                            IconButton(
-                                onClick = { viewModel.toggleFullScreen() },
+                            Row(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(12.dp)
-                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f), CircleShape)
+                                    .padding(10.dp)
+                                    .clip(RoundedCornerShape(28.dp))
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.88f))
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(28.dp)),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Filled.FullscreenExit, contentDescription = "Exit full screen")
+                                IconButton(
+                                    onClick = { viewModel.togglePageLock() },
+                                    modifier = Modifier.testTag("floating_lock_page_btn")
+                                ) {
+                                    Icon(
+                                        if (ui.pageLocked) Icons.Filled.Lock else Icons.Filled.LockOpen,
+                                        contentDescription = if (ui.pageLocked) "Unlock page" else "Lock page",
+                                        tint = if (ui.pageLocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { viewModel.toggleFullScreen() },
+                                    modifier = Modifier.testTag("show_tools_btn")
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Visibility,
+                                        contentDescription = "Show tools",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Tools", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+
+                        // Floating Character Guide Move/Pinch bar
+                        if (project.characterGuide.enabled && project.characterGuide.editModeOnCanvas) {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 12.dp)
+                                    .clip(RoundedCornerShape(24.dp))
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f))
+                                    .border(1.dp, Color(0xFF2EC5E6), RoundedCornerShape(24.dp))
+                                    .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    "Drag to move · Pinch to resize",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF2EC5E6)
+                                )
+                                Button(
+                                    onClick = { viewModel.updateCharacterGuide { it.copy(editModeOnCanvas = false) } },
+                                    modifier = Modifier.testTag("done_moving_character_btn")
+                                ) {
+                                    Text("Done", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                         }
 
                         // Floating Selection Action Bar
-                        if (ui.activeTool == ToolType.SELECT || ui.selectionRect != null || ui.selectionPathPoints.isNotEmpty()) {
+                        if ((!ui.fullScreenCanvas && ui.activeTool == ToolType.SELECT) || ui.selectionRect != null || ui.selectionPathPoints.isNotEmpty()) {
                             Row(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
@@ -718,6 +795,7 @@ private fun InspectorPanelContainer(
                 InspectorTab.PANELS -> MangaPanelEditor(page, viewModel)
                 InspectorTab.TEXT -> TextStudioPanel(page, importedFonts, ui.selectedBubbleId, ui.selectedTextId, viewModel, onImportFont)
                 InspectorTab.GUIDES -> GuidesPanel(project.guides, viewModel)
+                InspectorTab.CHARACTER -> CharacterGuidePanel(project.characterGuide, viewModel)
                 InspectorTab.PAGES -> PageManagerPanel(project, viewModel, onImportReference)
                 InspectorTab.HISTORY -> HistoryPanel(ui.historyItems, ui.canUndo, ui.canRedo, viewModel::undo, viewModel::redo)
             }

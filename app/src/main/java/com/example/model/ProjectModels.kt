@@ -162,6 +162,35 @@ data class GuideConfig(
 )
 
 @Immutable
+data class CharacterGuideConfig(
+    val enabled: Boolean = false,
+    val faceStyle: FaceGuideStyle = FaceGuideStyle.SHONEN,
+    val centerX: Float = 0.5f,
+    val centerY: Float = 0.44f,
+    val scale: Float = 0.44f, // head circle diameter relative to min(width, height)
+    val rotationDeg: Float = 0f,
+    val opacity: Float = 0.72f,
+    val colorArgb: Long = 0xFF2EA8FFL, // classic non-photo sketch blue
+    val locked: Boolean = false,
+    val editModeOnCanvas: Boolean = false,
+    val showFaceOutline: Boolean = true,
+    val showConstructionLines: Boolean = true,
+    val eyeStyle: EyeGuideStyle = EyeGuideStyle.NONE,
+    val eyesLockedToFace: Boolean = true,
+    val eyeScale: Float = 1.0f,
+    val eyeSpacing: Float = 1.0f,
+    val eyeOffsetY: Float = 0f, // normalized relative to head radius
+    val eyeTiltDeg: Float = 0f,
+    val eyeCenterX: Float = 0.5f,
+    val eyeCenterY: Float = 0.46f,
+    val eyeBaseScale: Float = 0.44f,
+    val eyeBaseRotDeg: Float = 0f,
+    val hairStyle: HairGuideStyle = HairGuideStyle.NONE,
+    val hairScale: Float = 1.0f,
+    val hairOffsetY: Float = 0f
+)
+
+@Immutable
 data class MangaPage(
     val id: String,
     val name: String,
@@ -196,6 +225,7 @@ data class StudioProject(
     val pages: List<MangaPage> = emptyList(),
     val activePageId: String = "",
     val guides: GuideConfig = GuideConfig(),
+    val characterGuide: CharacterGuideConfig = CharacterGuideConfig(),
     val references: List<ReferenceImage> = emptyList(),
     val recentColors: List<Long> = emptyList(),
     val favoriteColors: List<Long> = emptyList(),

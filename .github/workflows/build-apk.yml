@@ -91,17 +91,41 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk SNOWDRAW.apk
-          TAG="latest"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" SNOWDRAW.apk --clobber
           else
-            gh release create "$TAG" SNOWDRAW.apk \
+            TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          fi
+          BUILD_DATE="$(date -u '+%b %d, %Y')"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          APK_VERSIONED="SNOWDRAW-${TAG}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_VERSIONED"
+          cp app/build/outputs/apk/debug/app-debug.apk SNOWDRAW.apk
+
+          # Remove " — LATEST" from any previous release titles so only the newest one says LATEST
+          gh release list --limit 20 --json tagName,name --jq '.[] | select(.name | contains(" — LATEST")) | [.tagName, .name] | @tsv' | while IFS=$'\t' read -r OLD_TAG OLD_NAME; do
+            if [ -n "$OLD_TAG" ] && [ "$OLD_TAG" != "$TAG" ]; then
+              CLEAN_NAME="${OLD_NAME/ — LATEST/}"
+              gh release edit "$OLD_TAG" --title "$CLEAN_NAME" || true
+            fi
+          done
+
+          TITLE="SNOWDRAW ${TAG} — LATEST (${BUILD_DATE})"
+          NOTES=$(printf '%s\n' \
+            "**LATEST BUILD — Download \`${APK_VERSIONED}\` or \`SNOWDRAW.apk\` below.**" \
+            "" \
+            "- **Version:** ${TAG} (Build #${GITHUB_RUN_NUMBER})" \
+            "- **Built:** ${BUILD_TIME}" \
+            "- **Commit:** ${GITHUB_SHA::7} — ${COMMIT_MSG}")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_VERSIONED" SNOWDRAW.apk --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "$APK_VERSIONED" SNOWDRAW.apk \
               --target "${GITHUB_SHA}" \
-              --title "SNOWDRAW (${TAG})" \
-              --notes "Automated APK build from commit ${GITHUB_SHA::7}." \
+              --title "$TITLE" \
+              --notes "$NOTES" \
               --latest
           fi

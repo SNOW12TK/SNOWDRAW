@@ -292,13 +292,24 @@ private fun EraserInspector(
             }
         }
     }
-    if (settings.mode == EraserMode.AREA) {
-        StudioSlider("Area Tolerance", settings.areaTolerance.toFloat(), 4f..100f, "${settings.areaTolerance}", { v ->
-            viewModel.updateEraser { it.copy(areaTolerance = v.toInt()) }
-        })
+    if (settings.mode == EraserMode.AREA || settings.mode == EraserMode.INSTANT_STROKE) {
+        StudioSlider(
+            if (settings.mode == EraserMode.INSTANT_STROKE) "Line Color Match" else "Area Tolerance",
+            settings.areaTolerance.toFloat(),
+            4f..120f,
+            "${settings.areaTolerance}",
+            { v -> viewModel.updateEraser { it.copy(areaTolerance = v.toInt()) } }
+        )
+    }
+    if (settings.mode == EraserMode.INSTANT_STROKE) {
+        Text(
+            "Tap any drawn line or circle to erase just that whole shape cleanly. Empty background or huge fills are protected.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary
+        )
     }
 
-    SectionHeader("10 Eraser Modes")
+    SectionHeader("11 Eraser Modes")
     EraserMode.entries.chunked(2).forEach { pair ->
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             pair.forEach { mode ->

@@ -135,6 +135,17 @@ object EraserEngine {
                 )
             }
 
+            EraserMode.INSTANT_STROKE -> {
+                val p = points.first()
+                FillAndSelectionEngine.instantEraseStroke(
+                    target = targetBitmap,
+                    tapX = p.x.toInt(),
+                    tapY = p.y.toInt(),
+                    tapRadiusPx = max(12f, settings.sizePx * 0.55f).toInt(),
+                    tolerance = settings.areaTolerance.coerceAtLeast(36)
+                )
+            }
+
             EraserMode.VECTOR -> {
                 // Vector eraser operates directly on vector strokes, fallback soft raster erase if used on raster layer
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -279,6 +290,29 @@ object EraserEngine {
      * Render visual preview swatch demonstrating each eraser's real behaviour.
      */
     fun renderPreview(canvas: Canvas, width: Float, height: Float, mode: EraserMode, activeBrush: BrushPreset) {
+        if (mode == EraserMode.INSTANT_STROKE) {
+            // Show two shapes: left ring intact, right ring cleanly vanished with a tap crosshair
+            val cy = height * 0.5f
+            val r = height * 0.28f
+            val solid = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#D8DBE6")
+                style = Paint.Style.STROKE
+                strokeWidth = 4f
+            }
+            val dashed = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#7C6AF6")
+                style = Paint.Style.STROKE
+                strokeWidth = 2.5f
+                pathEffect = android.graphics.DashPathEffect(floatArrayOf(6f, 5f), 0f)
+            }
+            canvas.drawCircle(width * 0.30f, cy, r, solid)
+            canvas.drawCircle(width * 0.70f, cy, r, dashed)
+            val tapX = width * 0.70f + r * 0.7f
+            val tapY = cy - r * 0.7f
+            canvas.drawLine(tapX - 6f, tapY, tapX + 6f, tapY, dashed)
+            canvas.drawLine(tapX, tapY - 6f, tapX, tapY + 6f, dashed)
+            return
+        }
         val bg = Bitmap.createBitmap(width.toInt().coerceAtLeast(16), height.toInt().coerceAtLeast(16), Bitmap.Config.ARGB_8888)
         val bgC = Canvas(bg)
         val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#D8DBE6") }
