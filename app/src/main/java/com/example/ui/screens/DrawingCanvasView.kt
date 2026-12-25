@@ -193,6 +193,11 @@ private class StudioCanvasSurfaceView(
     private var charOriginAngle = 0f
     private var charOriginRot = 0f
 
+    // Active hovered stroke for live Instant Erase preview before finger release
+    private var hoveredInstantErasePts: List<CanvasPoint>? = null
+    private val previewStrokePath = Path()
+    private var lastTotalScale = 1f
+
     // Reusable paints
     private val bgPaint = Paint().apply { color = Color.parseColor("#0D0E13") }
     private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -208,10 +213,44 @@ private class StudioCanvasSurfaceView(
         strokeWidth = 3f
         color = Color.parseColor("#2EC5E6")
     }
-    private val eraserCursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    // High-contrast dual-ring eraser cursor (visible on both white & dark canvases!)
+    private val eraserCursorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(38, 255, 86, 112)
+    }
+    private val eraserCursorOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2f
+        strokeWidth = 3.5f
+        color = Color.parseColor("#1A1D26")
+    }
+    private val eraserCursorInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.8f
         color = Color.parseColor("#FFFFFF")
+    }
+    private val instantCursorFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(34, 46, 197, 230)
+    }
+    private val instantTargetGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.argb(105, 255, 77, 109)
+    }
+    private val instantTargetCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#FF4D6D")
+    }
+    private val eraserTrailPreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(150, 255, 255, 255)
+    }
+    private val eraserTrailOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(110, 255, 77, 109)
     }
     private val tempRect = RectF()
     private val tempLassoPath = Path()
@@ -346,6 +385,7 @@ private class StudioCanvasSurfaceView(
         val vh = height.toFloat().coerceAtLeast(1f)
         val fitScale = min(vw / p.widthPx.toFloat(), vh / p.heightPx.toFloat()) * 0.90f
         val totalScale = fitScale * zoomScale
+        lastTotalScale = totalScale.coerceAtLeast(0.05f)
 
         outMatrix.reset()
         outMatrix.postTranslate(-p.widthPx * 0.5f, -p.heightPx * 0.5f)
@@ -409,13 +449,74 @@ private class StudioCanvasSurfaceView(
                 }
             } else if (isErase) {
                 val last = activeStroke.last()
+                val uiPx = (1f / lastTotalScale).coerceIn(0.35f, 3.5f)
                 if (!transparentColorMode && eraserSettings.mode == EraserMode.INSTANT_STROKE) {
+                    // Highlight the EXACT stroke that will be deleted before lifting your finger!
+                    hoveredInstantErasePts?.let { targetPts ->
+                        if (targetPts.isNotEmpty()) {
+                            val glowW = max(12f * uiPx, eraserSettings.sizePx * 0.65f)
+                            val coreW = max(4f * uiPx, eraserSettings.sizePx * 0.22f)
+                            instantTargetGlowPaint.strokeWidth = glowW
+                            instantTargetCorePaint.strokeWidth = coreW
+                            if (targetPts.size == 1) {
+                                canvas.drawCircle(targetPts[0].x, targetPts[0].y, glowW * 0.5f, instantTargetGlowPaint)
+                                canvas.drawCircle(targetPts[0].x, targetPts[0].y, coreW * 0.5f, instantTargetCorePaint)
+                            } else {
+                                previewStrokePath.reset()
+                                previewStrokePath.moveTo(targetPts[0].x, targetPts[0].y)
+                                for (i in 1 until targetPts.size) previewStrokePath.lineTo(targetPts[i].x, targetPts[i].y)
+                                canvas.drawPath(previewStrokePath, instantTargetGlowPaint)
+                                canvas.drawPath(previewStrokePath, instantTargetCorePaint)
+                            }
+                        }
+                    }
+                    // High-contrast dual-ring tap target crosshair
                     val r = max(14f, eraserSettings.sizePx * 0.55f)
-                    canvas.drawCircle(last.x, last.y, r, gradPreviewPaint)
-                    canvas.drawLine(last.x - r * 0.45f, last.y, last.x + r * 0.45f, last.y, gradPreviewPaint)
-                    canvas.drawLine(last.x, last.y - r * 0.45f, last.x, last.y + r * 0.45f, gradPreviewPaint)
+                    eraserCursorOuterPaint.strokeWidth = 3.6f * uiPx
+                    eraserCursorInnerPaint.strokeWidth = 1.8f * uiPx
+                    canvas.drawCircle(last.x, last.y, r, instantCursorFillPaint)
+                    canvas.drawCircle(last.x, last.y, r, eraserCursorOuterPaint)
+                    canvas.drawCircle(last.x, last.y, r, eraserCursorInnerPaint)
+                    val ch = r * 0.45f
+                    canvas.drawLine(last.x - ch, last.y, last.x + ch, last.y, eraserCursorOuterPaint)
+                    canvas.drawLine(last.x, last.y - ch, last.x, last.y + ch, eraserCursorOuterPaint)
+                    canvas.drawLine(last.x - ch, last.y, last.x + ch, last.y, eraserCursorInnerPaint)
+                    canvas.drawLine(last.x, last.y - ch, last.x, last.y + ch, eraserCursorInnerPaint)
                 } else {
-                    canvas.drawCircle(last.x, last.y, max(4f, eraserSettings.sizePx * 0.5f), eraserCursorPaint)
+                    // Live translucent erase trail preview matching the active eraser's size & shape!
+                    val isSquare = !transparentColorMode && eraserSettings.mode == EraserMode.HARD_PIXEL
+                    val sz = when {
+                        transparentColorMode -> (activeBrush?.sizePx ?: eraserSettings.sizePx)
+                        eraserSettings.mode == EraserMode.PRECISION -> min(eraserSettings.sizePx, 10f).coerceAtLeast(1f)
+                        else -> max(2f, eraserSettings.sizePx)
+                    }
+                    val cap = if (isSquare) Paint.Cap.SQUARE else Paint.Cap.ROUND
+                    val join = if (isSquare) Paint.Join.MITER else Paint.Join.ROUND
+                    eraserTrailPreviewPaint.strokeWidth = sz
+                    eraserTrailPreviewPaint.strokeCap = cap
+                    eraserTrailPreviewPaint.strokeJoin = join
+                    eraserTrailOutlinePaint.strokeWidth = sz + 2.5f * uiPx
+                    eraserTrailOutlinePaint.strokeCap = cap
+                    eraserTrailOutlinePaint.strokeJoin = join
+                    if (activeStroke.size >= 2) {
+                        previewStrokePath.reset()
+                        previewStrokePath.moveTo(activeStroke[0].x, activeStroke[0].y)
+                        for (i in 1 until activeStroke.size - 1) {
+                            val mx = (activeStroke[i].x + activeStroke[i + 1].x) * 0.5f
+                            val my = (activeStroke[i].y + activeStroke[i + 1].y) * 0.5f
+                            previewStrokePath.quadTo(activeStroke[i].x, activeStroke[i].y, mx, my)
+                        }
+                        previewStrokePath.lineTo(last.x, last.y)
+                        canvas.drawPath(previewStrokePath, eraserTrailOutlinePaint)
+                        canvas.drawPath(previewStrokePath, eraserTrailPreviewPaint)
+                    }
+                    // High-contrast dual-ring eraser cursor (clearly visible on white AND dark backgrounds)
+                    val r = max(4f, sz * 0.5f)
+                    eraserCursorOuterPaint.strokeWidth = 3.4f * uiPx
+                    eraserCursorInnerPaint.strokeWidth = 1.8f * uiPx
+                    canvas.drawCircle(last.x, last.y, r, eraserCursorFillPaint)
+                    canvas.drawCircle(last.x, last.y, r, eraserCursorOuterPaint)
+                    canvas.drawCircle(last.x, last.y, r, eraserCursorInnerPaint)
                 }
             }
             if (ss >= 0) canvas.restoreToCount(ss)
@@ -489,6 +590,7 @@ private class StudioCanvasSurfaceView(
             if (!isMultiTouch) {
                 isMultiTouch = true
                 activeStroke.clear()
+                hoveredInstantErasePts = null
                 strokePanelClip = null
                 strokeSelClip = null
                 dragStartCanvas = null
@@ -672,12 +774,17 @@ private class StudioCanvasSurfaceView(
     }
 
     private fun handleDrawStroke(event: MotionEvent, pt: CanvasPoint, p: StudioProject, tilt: Float, orient: Float) {
+        val isInstantErasePreview = (isStylusEraser || activeTool == ToolType.ERASER) &&
+            !transparentColorMode && eraserSettings.mode == EraserMode.INSTANT_STROKE
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 activeStroke.clear()
                 strokePanelClip = viewModel.activePanelClipPath()
                 strokeSelClip = viewModel.activeSelectionPath()
                 activeStroke.add(pt)
+                hoveredInstantErasePts = if (isInstantErasePreview) {
+                    viewModel.findInstantEraseTargetPoints(pt.x, pt.y)
+                } else null
                 invalidate()
             }
             MotionEvent.ACTION_MOVE -> {
@@ -688,10 +795,15 @@ private class StudioCanvasSurfaceView(
                     val hp = toCanvasPoint(event.getHistoricalX(h), event.getHistoricalY(h), event.getHistoricalPressure(h), tilt, orient)
                     appendPointFiltered(GuideEngine.snapPoint(hp, anchor, p.guides, wf, hf))
                 }
-                appendPointFiltered(GuideEngine.snapPoint(pt, anchor, p.guides, wf, hf))
+                val snapped = GuideEngine.snapPoint(pt, anchor, p.guides, wf, hf)
+                appendPointFiltered(snapped)
+                if (isInstantErasePreview) {
+                    hoveredInstantErasePts = viewModel.findInstantEraseTargetPoints(snapped.x, snapped.y)
+                }
                 invalidate()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                hoveredInstantErasePts = null
                 if (activeStroke.isNotEmpty()) {
                     val copy = activeStroke.toList()
                     activeStroke.clear()

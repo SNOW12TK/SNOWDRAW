@@ -289,7 +289,7 @@ data class EraserSettings(
     val hardness: Float = 0.9f,
     val stabilization: Float = 0.2f,
     val pressureSize: Boolean = true,
-    val areaTolerance: Int = 32
+    val areaTolerance: Int = 24
 )
 
 @Immutable

@@ -261,6 +261,23 @@ private fun EraserInspector(
     viewModel: StudioViewModel
 ) {
     Text("Advanced Eraser System", style = MaterialTheme.typography.titleMedium)
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        listOf(
+            EraserMode.HARD_PIXEL to "Hard Pixel",
+            EraserMode.SOFT to "Soft",
+            EraserMode.INSTANT_STROKE to "Instant Erase"
+        ).forEach { (mode, label) ->
+            FilterChip(
+                selected = settings.mode == mode,
+                onClick = { viewModel.updateEraser { it.copy(mode = mode) } },
+                label = { Text(label) },
+                modifier = Modifier.testTag("quick_eraser_${mode.name.lowercase()}")
+            )
+        }
+    }
     Text(
         "Each mode has a genuinely different engine behaviour. Erasing affects only the active layer.",
         style = MaterialTheme.typography.bodySmall,
@@ -295,15 +312,15 @@ private fun EraserInspector(
     if (settings.mode == EraserMode.AREA || settings.mode == EraserMode.INSTANT_STROKE) {
         StudioSlider(
             if (settings.mode == EraserMode.INSTANT_STROKE) "Line Color Match" else "Area Tolerance",
-            settings.areaTolerance.toFloat(),
-            4f..120f,
+            settings.areaTolerance.toFloat().coerceIn(4f, if (settings.mode == EraserMode.INSTANT_STROKE) 100f else 120f),
+            4f..(if (settings.mode == EraserMode.INSTANT_STROKE) 100f else 120f),
             "${settings.areaTolerance}",
             { v -> viewModel.updateEraser { it.copy(areaTolerance = v.toInt()) } }
         )
     }
     if (settings.mode == EraserMode.INSTANT_STROKE) {
         Text(
-            "Tap any drawn line or circle to erase just that whole shape cleanly. Empty background or huge fills are protected.",
+            "Touch or slide onto any line or circle — it highlights in red before you lift, then only that single stroke disappears. Reopened drawings use safe local erase so your whole sketch is protected.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary
         )

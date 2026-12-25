@@ -8,6 +8,7 @@ import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import com.example.model.BrushPreset
 import com.example.model.CanvasPoint
@@ -18,11 +19,12 @@ import com.example.model.VectorStroke
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * Advanced 10-mode eraser engine:
+ * Advanced 11-mode eraser engine:
  * 1. Hard Pixel (crisp sharp unfeathered DST_OUT)
- * 2. Soft (feathered radial alpha falloff, pressure sensitive)
+ * 2. Soft (feathered radial alpha falloff, pressure sensitive — cached stamp bitmap for 0 GC lag)
  * 3. Hard Round (exact sharp circular cutouts)
  * 4. Soft Round (feathered circular shading cleanup)
  * 5. Brush-Shaped (runs active BrushEngine in DST_OUT mode!)
@@ -31,8 +33,46 @@ import kotlin.math.min
  * 8. Selection (clips strictly inside active selection path)
  * 9. Area (flood-erases enclosed colour region)
  * 10. Transparent Colour Mode (active brush acts as transparent eraser)
+ * 11. Instant Stroke (single-stroke removal in ViewModel + fast local bounded fallback)
  */
 object EraserEngine {
+
+    private val dstOutXfer = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+    private val sharpErasePaint = Paint(0).apply {
+        color = Color.BLACK
+        xfermode = dstOutXfer
+    }
+    private val smoothErasePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.BLACK
+        xfermode = dstOutXfer
+    }
+    private val stampErasePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = dstOutXfer
+    }
+    private val scratchPath = Path()
+    private val scratchRect = RectF()
+    private val softStampCache = mutableMapOf<Int, Bitmap>()
+
+    private fun getSoftStamp(hardStop: Float): Bitmap {
+        val bucket = (hardStop * 20f).roundToInt().coerceIn(1, 18)
+        softStampCache[bucket]?.let { if (!it.isRecycled) return it }
+        val size = 96
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val r = size * 0.5f
+        val stop = bucket / 20f
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                r, r, r,
+                intArrayOf(Color.argb(255, 0, 0, 0), Color.argb(128, 0, 0, 0), Color.argb(0, 0, 0, 0)),
+                floatArrayOf(0f, stop, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        c.drawCircle(r, r, r, p)
+        softStampCache[bucket] = bmp
+        return bmp
+    }
 
     fun eraseRasterStroke(
         targetBitmap: Bitmap,
@@ -40,10 +80,11 @@ object EraserEngine {
         settings: EraserSettings,
         activeBrush: BrushPreset,
         selectionClip: Path? = null,
-        panelClip: Path? = null
+        panelClip: Path? = null,
+        overrideCanvas: Canvas? = null
     ) {
         if (points.isEmpty() || targetBitmap.isRecycled) return
-        val canvas = Canvas(targetBitmap)
+        val canvas = overrideCanvas ?: Canvas(targetBitmap)
         val savePanel = if (panelClip != null) canvas.save().also { canvas.clipPath(panelClip) } else -1
         val saveSel = if (settings.mode == EraserMode.SELECTION && selectionClip != null) {
             canvas.save().also { canvas.clipPath(selectionClip) }
@@ -51,43 +92,34 @@ object EraserEngine {
 
         when (settings.mode) {
             EraserMode.HARD_PIXEL -> {
-                val paint = Paint(0).apply { // non-antialiased sharp pixel edge
-                    color = Color.BLACK
-                    alpha = (settings.opacity * 255f).toInt().coerceIn(1, 255)
-                    style = Paint.Style.STROKE
-                    strokeCap = Paint.Cap.SQUARE
-                    strokeJoin = Paint.Join.MITER
-                    strokeWidth = max(1f, settings.sizePx)
-                    xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
-                }
-                drawSharpPath(canvas, points, paint)
+                sharpErasePaint.alpha = (settings.opacity * 255f).toInt().coerceIn(1, 255)
+                sharpErasePaint.style = Paint.Style.STROKE
+                sharpErasePaint.strokeCap = Paint.Cap.SQUARE
+                sharpErasePaint.strokeJoin = Paint.Join.MITER
+                sharpErasePaint.strokeWidth = max(1f, settings.sizePx)
+                drawSharpPath(canvas, points, sharpErasePaint)
             }
 
             EraserMode.HARD_ROUND, EraserMode.PRECISION -> {
                 val sz = if (settings.mode == EraserMode.PRECISION) min(settings.sizePx, 10f).coerceAtLeast(1f) else settings.sizePx
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.BLACK
-                    alpha = (settings.opacity * 255f).toInt().coerceIn(1, 255)
-                    style = Paint.Style.STROKE
-                    strokeCap = Paint.Cap.ROUND
-                    strokeJoin = Paint.Join.ROUND
-                    strokeWidth = max(1f, sz)
-                    xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
-                }
+                smoothErasePaint.alpha = (settings.opacity * 255f).toInt().coerceIn(1, 255)
+                smoothErasePaint.style = Paint.Style.STROKE
+                smoothErasePaint.strokeCap = Paint.Cap.ROUND
+                smoothErasePaint.strokeJoin = Paint.Join.ROUND
+                smoothErasePaint.strokeWidth = max(1f, sz)
                 if (points.size == 1) {
-                    paint.style = Paint.Style.FILL
-                    canvas.drawCircle(points[0].x, points[0].y, sz * 0.5f, paint)
+                    smoothErasePaint.style = Paint.Style.FILL
+                    canvas.drawCircle(points[0].x, points[0].y, sz * 0.5f, smoothErasePaint)
                 } else {
-                    drawSmoothPath(canvas, points, paint)
+                    drawSmoothPath(canvas, points, smoothErasePaint)
                 }
             }
 
             EraserMode.SOFT, EraserMode.SOFT_ROUND, EraserMode.SELECTION -> {
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
-                }
-                val step = max(1.8f, settings.sizePx * 0.14f)
+                val step = max(2.2f, settings.sizePx * 0.24f)
                 val hardStop = if (settings.mode == EraserMode.SOFT_ROUND) 0.42f else (settings.hardness * 0.65f).coerceIn(0.05f, 0.72f)
+                val stamp = getSoftStamp(hardStop)
+                val alphaFactor = if (settings.mode == EraserMode.SOFT) 0.48f else 0.74f
                 for (i in 0 until points.size) {
                     val cur = points[i]
                     val prev = if (i == 0) cur else points[i - 1]
@@ -99,15 +131,10 @@ object EraserEngine {
                         val y = prev.y + (cur.y - prev.y) * u
                         val p = if (settings.pressureSize) (prev.pressure + (cur.pressure - prev.pressure) * u).coerceIn(0.15f, 1.2f) else 1f
                         val r = max(2f, settings.sizePx * 0.55f * p)
-                        val a = (settings.opacity * (if (settings.mode == EraserMode.SOFT) 0.45f * p else 0.72f) * 255f)
+                        stampErasePaint.alpha = (settings.opacity * (if (settings.mode == EraserMode.SOFT) alphaFactor * p else alphaFactor) * 255f)
                             .toInt().coerceIn(8, 255)
-                        paint.shader = RadialGradient(
-                            x, y, r,
-                            intArrayOf(Color.argb(a, 0, 0, 0), Color.argb(a / 2, 0, 0, 0), Color.argb(0, 0, 0, 0)),
-                            floatArrayOf(0f, hardStop, 1f),
-                            Shader.TileMode.CLAMP
-                        )
-                        canvas.drawCircle(x, y, r, paint)
+                        scratchRect.set(x - r, y - r, x + r, y + r)
+                        canvas.drawBitmap(stamp, null, scratchRect, stampErasePaint)
                     }
                 }
             }
@@ -136,27 +163,24 @@ object EraserEngine {
             }
 
             EraserMode.INSTANT_STROKE -> {
-                val p = points.first()
+                val p = points.last()
                 FillAndSelectionEngine.instantEraseStroke(
                     target = targetBitmap,
                     tapX = p.x.toInt(),
                     tapY = p.y.toInt(),
                     tapRadiusPx = max(12f, settings.sizePx * 0.55f).toInt(),
-                    tolerance = settings.areaTolerance.coerceAtLeast(36)
+                    tolerance = settings.areaTolerance.coerceIn(4, 100)
                 )
             }
 
             EraserMode.VECTOR -> {
                 // Vector eraser operates directly on vector strokes, fallback soft raster erase if used on raster layer
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.BLACK
-                    alpha = (settings.opacity * 255f).toInt().coerceIn(1, 255)
-                    style = Paint.Style.STROKE
-                    strokeCap = Paint.Cap.ROUND
-                    strokeWidth = max(2f, settings.sizePx)
-                    xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
-                }
-                drawSmoothPath(canvas, points, paint)
+                smoothErasePaint.alpha = (settings.opacity * 255f).toInt().coerceIn(1, 255)
+                smoothErasePaint.style = Paint.Style.STROKE
+                smoothErasePaint.strokeCap = Paint.Cap.ROUND
+                smoothErasePaint.strokeJoin = Paint.Join.ROUND
+                smoothErasePaint.strokeWidth = max(2f, settings.sizePx)
+                drawSmoothPath(canvas, points, smoothErasePaint)
             }
         }
 
@@ -254,24 +278,22 @@ object EraserEngine {
             canvas.drawRect(pts[0].x - h, pts[0].y - h, pts[0].x + h, pts[0].y + h, paint)
             return
         }
-        val path = Path().apply {
-            moveTo(pts[0].x, pts[0].y)
-            for (i in 1 until pts.size) lineTo(pts[i].x, pts[i].y)
-        }
-        canvas.drawPath(path, paint)
+        scratchPath.reset()
+        scratchPath.moveTo(pts[0].x, pts[0].y)
+        for (i in 1 until pts.size) scratchPath.lineTo(pts[i].x, pts[i].y)
+        canvas.drawPath(scratchPath, paint)
     }
 
     private fun drawSmoothPath(canvas: Canvas, pts: List<CanvasPoint>, paint: Paint) {
-        val path = Path().apply {
-            moveTo(pts[0].x, pts[0].y)
-            for (i in 1 until pts.size - 1) {
-                val mx = (pts[i].x + pts[i + 1].x) * 0.5f
-                val my = (pts[i].y + pts[i + 1].y) * 0.5f
-                quadTo(pts[i].x, pts[i].y, mx, my)
-            }
-            lineTo(pts.last().x, pts.last().y)
+        scratchPath.reset()
+        scratchPath.moveTo(pts[0].x, pts[0].y)
+        for (i in 1 until pts.size - 1) {
+            val mx = (pts[i].x + pts[i + 1].x) * 0.5f
+            val my = (pts[i].y + pts[i + 1].y) * 0.5f
+            scratchPath.quadTo(pts[i].x, pts[i].y, mx, my)
         }
-        canvas.drawPath(path, paint)
+        scratchPath.lineTo(pts.last().x, pts.last().y)
+        canvas.drawPath(scratchPath, paint)
     }
 
     private fun segmentsIntersect(a: CanvasPoint, b: CanvasPoint, c: CanvasPoint, d: CanvasPoint): Boolean {

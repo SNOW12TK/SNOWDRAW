@@ -21,7 +21,9 @@ sealed class HistorySnapshot(
         val after: Bitmap,
         val offsetX: Int = 0,
         val offsetY: Int = 0,
-        val isFullReplace: Boolean = true
+        val isFullReplace: Boolean = true,
+        val onUndoExtra: (() -> Unit)? = null,
+        val onRedoExtra: (() -> Unit)? = null
     ) : HistorySnapshot(HistoryItem(UUID.randomUUID().toString(), label))
 
     /** Lightweight metadata snapshot for layers, panels, text, bubbles, vector strokes, ordering, opacity, etc. */

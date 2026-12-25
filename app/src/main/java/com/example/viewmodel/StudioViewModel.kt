@@ -145,8 +145,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsStore = SettingsStore(application)
     private val history = HistoryManager(30)
 
+    private data class RecordedStroke(
+        val id: String,
+        val points: List<CanvasPoint>,
+        val brush: BrushPreset,
+        val colorArgb: Long,
+        val sizePx: Float,
+        val opacity: Float,
+        val alphaLock: Boolean,
+        val pressureMultiplier: Float,
+        val isEraser: Boolean,
+        val eraserSettings: EraserSettings?,
+        val panelClipCopy: Path?,
+        val selClipCopy: Path?,
+        val minX: Float,
+        val minY: Float,
+        val maxX: Float,
+        val maxY: Float
+    )
+
     /** Offscreen ARGB_8888 bitmap per layer ID (kept in memory for fast GPU-accelerated rendering). */
     val layerBitmaps = mutableMapOf<String, Bitmap>()
+    private val recordedStrokesByLayer = mutableMapOf<String, MutableList<RecordedStroke>>()
+    private val layersWithUnrecordedBase = mutableSetOf<String>()
     private var clipboardBitmap: Bitmap? = null
     private var autosaveJob: Job? = null
     private var isDirty = false
@@ -281,6 +302,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         viewModelScope.launch {
             recycleAllBitmaps()
+            clearAllRecordedStrokes(markExistingAsUnrecorded = false)
             history.clear()
             val projId = UUID.randomUUID().toString()
             val pageId = UUID.randomUUID().toString()
@@ -350,6 +372,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 recycleAllBitmaps()
                 history.clear()
                 layerBitmaps.putAll(loadedBitmaps)
+                clearAllRecordedStrokes(markExistingAsUnrecorded = true)
                 // Guarantee every non-vector/non-group layer has a mutable bitmap
                 project.pages.forEach { pg ->
                     pg.layers.forEach { l ->
@@ -474,6 +497,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             db.projectIndexDao().deleteById(projectId)
             if (_ui.value.project?.id == projectId) {
                 recycleAllBitmaps()
+                clearAllRecordedStrokes(markExistingAsUnrecorded = false)
                 _ui.update { it.copy(project = null, route = StudioRoute.HOME) }
             }
             refreshStorageStats()
@@ -500,6 +524,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         layerBitmaps.clear()
         layerBitmaps.putAll(updatedBitmaps)
+        clearAllRecordedStrokes(markExistingAsUnrecorded = true)
         _ui.update {
             it.copy(
                 project = project.copy(widthPx = w, heightPx = h),
@@ -797,72 +822,139 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Smart one-tap connected-stroke eraser on raster layers (removes a whole drawn line/circle cleanly!)
+        // Smart one-tap Instant Erase on raster layers:
+        // Tier 1: Exact single-stroke deletion via RecordedStroke dirty-rect replay (keeps crossing lines 100% intact!)
+        // Tier 2: Safe, ultra-fast local bounded fallback for imported/loaded/filled artwork.
         val isInstantRasterErase = isErasing && !_ui.value.transparentColorMode && _ui.value.eraserSettings.mode == EraserMode.INSTANT_STROKE
         if (isInstantRasterErase) {
             val bmp = layerBitmaps[layerId] ?: return
+            val targetPt = rawPoints.last()
+            val hitRadius = maxOf(24f, _ui.value.eraserSettings.sizePx * 0.7f)
+            val pageId = pg.id
+
+            // Tier 1: exact single stroke removal
+            if (layerId !in layersWithUnrecordedBase) {
+                val strokeList = recordedStrokesByLayer[layerId]
+                val hitIndex = if (strokeList != null) findBestRecordedStrokeIndex(strokeList, targetPt.x, targetPt.y, hitRadius) else -1
+                if (strokeList != null && hitIndex >= 0) {
+                    val beforeStrokes = strokeList.toList()
+                    val removed = strokeList[hitIndex]
+                    val afterStrokes = beforeStrokes.toMutableList().apply { removeAt(hitIndex) }
+                    recordedStrokesByLayer[layerId] = afterStrokes.toMutableList()
+
+                    val pad = maxOf(removed.sizePx * 2.2f + 16f, 24f)
+                    val rx = floor(removed.minX - pad).toInt().coerceIn(0, bmp.width - 1)
+                    val ry = floor(removed.minY - pad).toInt().coerceIn(0, bmp.height - 1)
+                    val rRight = ceil(removed.maxX + pad).toInt().coerceIn(rx + 1, bmp.width)
+                    val rBottom = ceil(removed.maxY + pad).toInt().coerceIn(ry + 1, bmp.height)
+                    val rw = (rRight - rx).coerceAtLeast(1)
+                    val rh = (rBottom - ry).coerceAtLeast(1)
+                    val beforePatch = Bitmap.createBitmap(bmp, rx, ry, rw, rh)
+                    val afterPatch = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
+                    val pc = Canvas(afterPatch)
+                    pc.translate(-rx.toFloat(), -ry.toFloat())
+                    for (s in afterStrokes) {
+                        val sp = maxOf(s.sizePx * 2.0f + 12f, 20f)
+                        if (s.maxX + sp < rx || s.minX - sp > rRight || s.maxY + sp < ry || s.minY - sp > rBottom) continue
+                        if (s.isEraser && s.eraserSettings != null) {
+                            val sSel = if (s.selClipCopy != null && s.eraserSettings.mode != EraserMode.SELECTION) {
+                                pc.save().also { pc.clipPath(s.selClipCopy) }
+                            } else -1
+                            EraserEngine.eraseRasterStroke(
+                                targetBitmap = afterPatch,
+                                points = s.points,
+                                settings = s.eraserSettings,
+                                activeBrush = s.brush,
+                                selectionClip = s.selClipCopy,
+                                panelClip = s.panelClipCopy,
+                                overrideCanvas = pc
+                            )
+                            if (sSel >= 0) pc.restoreToCount(sSel)
+                        } else {
+                            val sPanel = if (s.panelClipCopy != null) pc.save().also { pc.clipPath(s.panelClipCopy) } else -1
+                            val sSel = if (s.selClipCopy != null) pc.save().also { pc.clipPath(s.selClipCopy) } else -1
+                            BrushEngine.renderStroke(
+                                canvas = pc,
+                                rawPoints = s.points,
+                                brush = s.brush,
+                                colorArgb = s.colorArgb,
+                                overrideSizePx = s.sizePx,
+                                overrideOpacity = s.opacity,
+                                eraseMode = false,
+                                alphaLock = s.alphaLock,
+                                pressureMultiplier = s.pressureMultiplier
+                            )
+                            if (sSel >= 0) pc.restoreToCount(sSel)
+                            if (sPanel >= 0) pc.restoreToCount(sPanel)
+                        }
+                    }
+
+                    val targetCanvas = Canvas(bmp)
+                    val srcPaint = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
+                    targetCanvas.drawBitmap(afterPatch, rx.toFloat(), ry.toFloat(), srcPaint)
+                    pushHistory(
+                        HistorySnapshot.BitmapDelta(
+                            label = "Instant Erase",
+                            pageId = pageId,
+                            layerId = layerId,
+                            before = beforePatch,
+                            after = afterPatch,
+                            offsetX = rx,
+                            offsetY = ry,
+                            isFullReplace = false,
+                            onUndoExtra = { recordedStrokesByLayer[layerId] = beforeStrokes.toMutableList() },
+                            onRedoExtra = { recordedStrokesByLayer[layerId] = afterStrokes.toMutableList() }
+                        )
+                    )
+                    bumpRevision()
+                    markDirty()
+                    return
+                }
+            }
+
+            // Tier 2: safe local bounded fallback for flattened/reopened/imported raster art
             val effectiveClip = when {
                 panelClip != null && selClip != null -> Path(panelClip).apply { op(selClip, Path.Op.INTERSECT) }
                 panelClip != null -> panelClip
                 else -> selClip
             }
             val tapRadius = maxOf(14f, _ui.value.eraserSettings.sizePx * 0.55f).toInt().coerceIn(8, 36)
-            val tol = _ui.value.eraserSettings.areaTolerance.coerceIn(28, 120)
-            val pageId = pg.id
-            // Collect sparse tap points (single tap = 1 point; swipe = up to 6 spaced samples)
-            val sampleTargets = mutableListOf<CanvasPoint>()
-            mirroredLists.forEach { pts ->
-                pts.forEach { p ->
-                    if (sampleTargets.size < 6 && sampleTargets.none { prev ->
-                            kotlin.math.hypot(p.x - prev.x, p.y - prev.y) < maxOf(24f, tapRadius * 1.2f)
-                        }
-                    ) {
-                        sampleTargets.add(p)
-                    }
-                }
-            }
+            // Faithfully honor user tolerance (no hidden clamp up to 28!)
+            val tol = _ui.value.eraserSettings.areaTolerance.coerceIn(4, 100)
+            val maxR = maxOf(96f, _ui.value.eraserSettings.sizePx * 4f).toInt().coerceIn(72, 180)
+            val pt = targetPt
             viewModelScope.launch(Dispatchers.Default) {
-                var erasedAny = false
-                var abortedTooLarge = false
-                for (pt in sampleTargets) {
-                    val outcome = FillAndSelectionEngine.instantEraseStroke(
-                        target = bmp,
-                        tapX = pt.x.toInt(),
-                        tapY = pt.y.toInt(),
-                        tapRadiusPx = tapRadius,
-                        tolerance = tol,
-                        clipPath = effectiveClip
-                    )
+                val outcome = FillAndSelectionEngine.instantEraseStroke(
+                    target = bmp,
+                    tapX = pt.x.toInt(),
+                    tapY = pt.y.toInt(),
+                    tapRadiusPx = tapRadius,
+                    tolerance = tol,
+                    clipPath = effectiveClip,
+                    maxRadiusPx = maxR
+                )
+                withContext(Dispatchers.Main) {
                     when (outcome) {
                         is FillAndSelectionEngine.InstantEraseResult.Erased -> {
-                            erasedAny = true
-                            withContext(Dispatchers.Main) {
-                                pushHistory(
-                                    HistorySnapshot.BitmapDelta(
-                                        label = "Instant Erase",
-                                        pageId = pageId,
-                                        layerId = layerId,
-                                        before = outcome.beforePatch,
-                                        after = outcome.afterPatch,
-                                        offsetX = outcome.offsetX,
-                                        offsetY = outcome.offsetY,
-                                        isFullReplace = false
-                                    )
+                            pushHistory(
+                                HistorySnapshot.BitmapDelta(
+                                    label = "Instant Erase",
+                                    pageId = pageId,
+                                    layerId = layerId,
+                                    before = outcome.beforePatch,
+                                    after = outcome.afterPatch,
+                                    offsetX = outcome.offsetX,
+                                    offsetY = outcome.offsetY,
+                                    isFullReplace = false
                                 )
-                            }
+                            )
+                            bumpRevision()
+                            markDirty()
                         }
                         FillAndSelectionEngine.InstantEraseResult.TooLargeSafetyAbort -> {
-                            abortedTooLarge = true
+                            _ui.update { it.copy(toastMessage = "Too large to instant-erase — zoom in or use Hard/Soft Eraser") }
                         }
                         FillAndSelectionEngine.InstantEraseResult.NoInkHit -> Unit
-                    }
-                }
-                withContext(Dispatchers.Main) {
-                    if (erasedAny) {
-                        bumpRevision()
-                        markDirty()
-                    } else if (abortedTooLarge) {
-                        _ui.update { it.copy(toastMessage = "Region too large — use Area Eraser for full fills") }
                     }
                 }
             }
@@ -872,6 +964,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         // Raster-based layer commit with dirty-rect delta undo snapshot
         val bmp = layerBitmaps.getOrPut(layerId) { createBlankBitmap(proj.widthPx, proj.heightPx) }
         val isAreaErase = isErasing && _ui.value.eraserSettings.mode == EraserMode.AREA
+        if (isAreaErase) {
+            clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = true)
+        }
         var minX = Float.POSITIVE_INFINITY
         var minY = Float.POSITIVE_INFINITY
         var maxX = Float.NEGATIVE_INFINITY
@@ -908,12 +1003,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             canvas.save().also { canvas.clipPath(selClip) }
         } else -1
 
+        val effectiveEraserSettings = if (_ui.value.transparentColorMode) {
+            _ui.value.eraserSettings.copy(mode = EraserMode.TRANSPARENT_MODE, sizePx = brush.sizePx)
+        } else {
+            _ui.value.eraserSettings
+        }
+        val pressureMult = settings.value.pressureSensitivity
+
         val label = if (isErasing) {
             mirroredLists.forEach { pts ->
                 EraserEngine.eraseRasterStroke(
                     targetBitmap = bmp,
                     points = pts,
-                    settings = if (_ui.value.transparentColorMode) _ui.value.eraserSettings.copy(mode = EraserMode.TRANSPARENT_MODE, sizePx = brush.sizePx) else _ui.value.eraserSettings,
+                    settings = effectiveEraserSettings,
                     activeBrush = brush,
                     selectionClip = selClip,
                     panelClip = null // already clipped above
@@ -931,7 +1033,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     overrideOpacity = brush.opacity,
                     eraseMode = false,
                     alphaLock = layer.alphaLock,
-                    pressureMultiplier = settings.value.pressureSensitivity
+                    pressureMultiplier = pressureMult
                 )
             }
             "${brush.name} Stroke"
@@ -939,6 +1041,51 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         if (saveSel >= 0) canvas.restoreToCount(saveSel)
         if (savePanel >= 0) canvas.restoreToCount(savePanel)
+
+        val addedRecorded = mutableListOf<RecordedStroke>()
+        if (!isAreaErase && layerId !in layersWithUnrecordedBase) {
+            val panelCopy = panelClip?.let { Path(it) }
+            val selCopy = selClip?.let { Path(it) }
+            val list = recordedStrokesByLayer.getOrPut(layerId) { mutableListOf() }
+            mirroredLists.forEach { pts ->
+                if (pts.isEmpty()) return@forEach
+                var sMinX = Float.POSITIVE_INFINITY
+                var sMinY = Float.POSITIVE_INFINITY
+                var sMaxX = Float.NEGATIVE_INFINITY
+                var sMaxY = Float.NEGATIVE_INFINITY
+                pts.forEach { p ->
+                    if (p.x < sMinX) sMinX = p.x
+                    if (p.y < sMinY) sMinY = p.y
+                    if (p.x > sMaxX) sMaxX = p.x
+                    if (p.y > sMaxY) sMaxY = p.y
+                }
+                val rec = RecordedStroke(
+                    id = UUID.randomUUID().toString(),
+                    points = pts.toList(),
+                    brush = brush,
+                    colorArgb = _ui.value.primaryColorArgb,
+                    sizePx = if (isErasing) effectiveEraserSettings.sizePx else brush.sizePx,
+                    opacity = if (isErasing) effectiveEraserSettings.opacity else brush.opacity,
+                    alphaLock = layer.alphaLock,
+                    pressureMultiplier = pressureMult,
+                    isEraser = isErasing,
+                    eraserSettings = if (isErasing) effectiveEraserSettings else null,
+                    panelClipCopy = panelCopy,
+                    selClipCopy = selCopy,
+                    minX = sMinX,
+                    minY = sMinY,
+                    maxX = sMaxX,
+                    maxY = sMaxY
+                )
+                list.add(rec)
+                addedRecorded.add(rec)
+            }
+            if (list.size > 250) {
+                // Once a layer exceeds 250 live strokes, bake older history cleanly so replay never lies
+                clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = true)
+            }
+        }
+        val addedIds = if (addedRecorded.isNotEmpty()) addedRecorded.map { it.id }.toSet() else emptySet()
 
         val afterBmp = if (useFullReplace) {
             bmp.copy(Bitmap.Config.ARGB_8888, false)
@@ -954,7 +1101,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 after = afterBmp,
                 offsetX = if (useFullReplace) 0 else rx,
                 offsetY = if (useFullReplace) 0 else ry,
-                isFullReplace = useFullReplace
+                isFullReplace = useFullReplace,
+                onUndoExtra = if (addedIds.isNotEmpty()) {
+                    { recordedStrokesByLayer[layerId]?.removeAll { it.id in addedIds } }
+                } else null,
+                onRedoExtra = if (addedRecorded.isNotEmpty()) {
+                    {
+                        if (layerId !in layersWithUnrecordedBase) {
+                            recordedStrokesByLayer.getOrPut(layerId) { mutableListOf() }.addAll(addedRecorded)
+                        }
+                    }
+                } else null
             )
         )
         bumpRevision()
@@ -994,6 +1151,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (sample !== target) sample.recycle()
             val after = target.copy(Bitmap.Config.ARGB_8888, false)
             withContext(Dispatchers.Main) {
+                clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = true)
                 pushHistory(HistorySnapshot.BitmapDelta("Fill Bucket", pg.id, layerId, before, after))
                 bumpRevision()
                 markDirty()
@@ -1016,6 +1174,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             activeSelectionPath() ?: activePanelClipPath()
         )
         val after = target.copy(Bitmap.Config.ARGB_8888, false)
+        clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = true)
         pushHistory(HistorySnapshot.BitmapDelta("Apply Gradient", pg.id, layerId, before, after))
         bumpRevision()
         markDirty()
@@ -1049,6 +1208,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val before = bmp.copy(Bitmap.Config.ARGB_8888, false)
         FillAndSelectionEngine.clearSelection(bmp, path)
         val after = bmp.copy(Bitmap.Config.ARGB_8888, false)
+        clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = true)
         pushHistory(HistorySnapshot.BitmapDelta("Clear Selection", pg.id, layerId, before, after))
         bumpRevision()
         markDirty()
@@ -1070,6 +1230,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val pg = activePage ?: return
         val newId = UUID.randomUUID().toString()
         layerBitmaps[newId] = clip.copy(Bitmap.Config.ARGB_8888, true)
+        layersWithUnrecordedBase.add(newId)
         val layer = LayerMeta(id = newId, name = "Pasted Layer", type = LayerType.RASTER)
         val after = pg.copy(layers = pg.layers + layer)
         pushHistory(HistorySnapshot.PageMetaDelta("Paste Layer", pg, after))
@@ -1143,6 +1304,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val src = pg.layers[idx]
         val newId = UUID.randomUUID().toString()
         layerBitmaps[src.id]?.let { layerBitmaps[newId] = it.copy(Bitmap.Config.ARGB_8888, true) }
+        layersWithUnrecordedBase.add(newId)
         val dup = src.copy(id = newId, name = "${src.name} Copy")
         val nextList = pg.layers.toMutableList().apply { add(idx + 1, dup) }
         val after = pg.copy(layers = nextList)
@@ -1159,6 +1321,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val nextList = pg.layers.filterNot { it.id == layerId }
         val after = pg.copy(layers = nextList)
+        clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = false)
         pushHistory(HistorySnapshot.PageMetaDelta("Delete Layer", pg, after))
         replaceActivePage(after)
         if (_ui.value.activeLayerId == layerId) {
@@ -1200,6 +1363,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val nextList = pg.layers.toMutableList().apply { removeAt(idx) }
         val after = pg.copy(layers = nextList)
+        clearRecordedStrokesForLayer(bot.id, hasUnrecordedPixels = true)
+        clearRecordedStrokesForLayer(top.id, hasUnrecordedPixels = false)
         pushHistory(HistorySnapshot.PageMetaDelta("Merge Down", pg, after))
         replaceActivePage(after)
         _ui.update { it.copy(activeLayerId = bot.id, toastMessage = "Merged '${top.name}' down") }
@@ -1405,6 +1570,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 c.drawBitmap(decoded, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
                 decoded.recycle()
                 layerBitmaps[id] = layerBmp
+                layersWithUnrecordedBase.add(id)
                 val layer = LayerMeta(id = id, name = "Image Layer", type = LayerType.IMAGE, imagePath = dest.absolutePath)
                 val after = pg.copy(layers = pg.layers + layer)
                 pushHistory(HistorySnapshot.PageMetaDelta("Import Image Layer", pg, after))
@@ -1501,6 +1667,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val newLayers = src.layers.map { l ->
             val newLid = UUID.randomUUID().toString()
             layerBitmaps[l.id]?.let { layerBitmaps[newLid] = it.copy(Bitmap.Config.ARGB_8888, true) }
+            layersWithUnrecordedBase.add(newLid)
             l.copy(id = newLid)
         }
         val dup = src.copy(
@@ -1653,6 +1820,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val before = bmp.copy(Bitmap.Config.ARGB_8888, false)
         CharacterGuideEngine.stampToBitmap(bmp, cfg)
         val after = bmp.copy(Bitmap.Config.ARGB_8888, false)
+        clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = true)
         pushHistory(
             HistorySnapshot.BitmapDelta(
                 label = "Stamp Character Guide",
@@ -1717,6 +1885,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     val p = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC) }
                     c.drawBitmap(src, snap.offsetX.toFloat(), snap.offsetY.toFloat(), p)
                 }
+                if (isUndo) snap.onUndoExtra?.invoke() else snap.onRedoExtra?.invoke()
                 bumpRevision()
             }
             is HistorySnapshot.PageMetaDelta -> {
@@ -1825,6 +1994,87 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private fun createBlankBitmap(w: Int, h: Int): Bitmap =
         Bitmap.createBitmap(w.coerceIn(64, 4096), h.coerceIn(64, 4096), Bitmap.Config.ARGB_8888)
 
+    private fun clearRecordedStrokesForLayer(layerId: String, hasUnrecordedPixels: Boolean) {
+        recordedStrokesByLayer.remove(layerId)
+        if (hasUnrecordedPixels) layersWithUnrecordedBase.add(layerId)
+        else layersWithUnrecordedBase.remove(layerId)
+    }
+
+    private fun clearAllRecordedStrokes(markExistingAsUnrecorded: Boolean) {
+        recordedStrokesByLayer.clear()
+        layersWithUnrecordedBase.clear()
+        if (markExistingAsUnrecorded) {
+            layersWithUnrecordedBase.addAll(layerBitmaps.keys)
+        }
+    }
+
+    /** Returns the polyline points of the exact stroke under (canvasX, canvasY) for live Instant Erase preview. */
+    fun findInstantEraseTargetPoints(canvasX: Float, canvasY: Float): List<CanvasPoint>? {
+        val pg = activePage ?: return null
+        val layerId = _ui.value.activeLayerId ?: return null
+        val layer = pg.layers.firstOrNull { it.id == layerId } ?: return null
+        val hitRadius = maxOf(24f, _ui.value.eraserSettings.sizePx * 0.7f)
+        if (layer.type == LayerType.VECTOR) {
+            var bestPts: List<CanvasPoint>? = null
+            var bestScore = Float.MAX_VALUE
+            for (i in pg.vectorStrokes.indices.reversed()) {
+                val s = pg.vectorStrokes[i]
+                if (s.layerId != layerId || s.isEraser || s.points.isEmpty()) continue
+                val d = distanceToPolyline(canvasX, canvasY, s.points, s.sizePx * 0.55f)
+                if (d <= hitRadius && d < bestScore) {
+                    bestScore = d
+                    bestPts = s.points
+                }
+            }
+            return bestPts
+        }
+        if (layerId in layersWithUnrecordedBase) return null
+        val list = recordedStrokesByLayer[layerId] ?: return null
+        val idx = findBestRecordedStrokeIndex(list, canvasX, canvasY, hitRadius)
+        return if (idx >= 0) list[idx].points else null
+    }
+
+    private fun findBestRecordedStrokeIndex(
+        strokes: List<RecordedStroke>,
+        x: Float,
+        y: Float,
+        hitRadius: Float
+    ): Int {
+        var bestIdx = -1
+        var bestDist = Float.MAX_VALUE
+        for (i in strokes.indices.reversed()) {
+            val s = strokes[i]
+            if (s.isEraser || s.points.isEmpty()) continue
+            val pad = s.sizePx * 0.55f + hitRadius
+            if (x < s.minX - pad || x > s.maxX + pad || y < s.minY - pad || y > s.maxY + pad) continue
+            val d = distanceToPolyline(x, y, s.points, s.sizePx * 0.55f)
+            if (d <= hitRadius && d + 0.5f < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    private fun distanceToPolyline(x: Float, y: Float, pts: List<CanvasPoint>, halfWidth: Float): Float {
+        if (pts.isEmpty()) return Float.MAX_VALUE
+        if (pts.size == 1) return (kotlin.math.hypot(x - pts[0].x, y - pts[0].y) - halfWidth).coerceAtLeast(0f)
+        var best = Float.MAX_VALUE
+        for (i in 0 until pts.size - 1) {
+            val ax = pts[i].x
+            val ay = pts[i].y
+            val bx = pts[i + 1].x
+            val by = pts[i + 1].y
+            val dx = bx - ax
+            val dy = by - ay
+            val lenSq = dx * dx + dy * dy
+            val t = if (lenSq <= 0.0001f) 0f else (((x - ax) * dx + (y - ay) * dy) / lenSq).coerceIn(0f, 1f)
+            val d = kotlin.math.hypot(x - (ax + t * dx), y - (ay + t * dy)) - halfWidth
+            if (d < best) best = d
+        }
+        return best.coerceAtLeast(0f)
+    }
+
     private fun recycleAllBitmaps() {
         layerBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
         layerBitmaps.clear()
@@ -1847,6 +2097,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         recycleAllBitmaps()
+        clearAllRecordedStrokes(markExistingAsUnrecorded = false)
         clipboardBitmap?.recycle()
         super.onCleared()
     }
