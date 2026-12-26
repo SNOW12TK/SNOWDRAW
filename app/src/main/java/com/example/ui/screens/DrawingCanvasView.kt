@@ -9,6 +9,10 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import androidx.compose.runtime.Composable
@@ -25,10 +29,12 @@ import com.example.model.EraserMode
 import com.example.model.EraserSettings
 import com.example.model.ImportedFont
 import com.example.model.MangaPage
+import com.example.model.RulerType
 import com.example.model.SelectionMode
 import com.example.model.StudioProject
 import com.example.model.ToolType
 import com.example.viewmodel.StudioViewModel
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -198,6 +204,40 @@ private class StudioCanvasSurfaceView(
     private val previewStrokePath = Path()
     private var lastTotalScale = 1f
 
+    // 2-finger 2.5-second hold to move/resize/rotate active construction tools ONLY
+    private val toolHoldDurationMs = 2500L
+    private val viewDensity = context.resources.displayMetrics.density
+    private val holdMoveSlopPx = 22f * viewDensity
+    private val holdHandler = Handler(Looper.getMainLooper())
+    private var toolHoldPending = false
+    private var toolHoldStartMs = 0L
+    private var toolHoldProgress = 0f
+    private var toolHoldOriginFx = 0f
+    private var toolHoldOriginFy = 0f
+    private var toolHoldOriginSpan = 0f
+    private var isToolTransformMode = false
+    private var toolTransformTarget = 0 // 0=none, 1=ruler, 2=characterGuide
+    private var toolTransformDidChange = false
+    private var liveRulerX = 0.5f
+    private var liveRulerY = 0.5f
+    private var liveRulerRadius = 0.25f
+    private var liveRulerAngleDeg = 0f
+    private var liveRulerEllipseRatio = 0.65f
+
+    private val toolHoldTickRunnable = object : Runnable {
+        override fun run() {
+            if (!toolHoldPending) return
+            val elapsed = SystemClock.uptimeMillis() - toolHoldStartMs
+            toolHoldProgress = (elapsed.toFloat() / toolHoldDurationMs.toFloat()).coerceIn(0f, 1f)
+            if (elapsed >= toolHoldDurationMs) {
+                activateToolTransformMode()
+            } else {
+                invalidate()
+                holdHandler.postDelayed(this, 16L)
+            }
+        }
+    }
+
     // Reusable paints
     private val bgPaint = Paint().apply { color = Color.parseColor("#0D0E13") }
     private val blitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -252,8 +292,52 @@ private class StudioCanvasSurfaceView(
         style = Paint.Style.STROKE
         color = Color.argb(110, 255, 77, 109)
     }
+    private val liveToolGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.argb(95, 46, 197, 230)
+    }
+    private val liveToolCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#2EC5E6")
+    }
+    private val liveToolHandleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(220, 46, 197, 230)
+    }
+    private val hudPillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(222, 19, 22, 32)
+    }
+    private val hudPillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * viewDensity
+        color = Color.argb(190, 46, 197, 230)
+    }
+    private val hudRingTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 5f * viewDensity
+        color = Color.argb(90, 255, 255, 255)
+    }
+    private val hudRingFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 5f * viewDensity
+        color = Color.parseColor("#2EC5E6")
+    }
+    private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 12.5f * viewDensity
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val hudSubTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#B5EBF8")
+        textSize = 11f * viewDensity
+        textAlign = Paint.Align.CENTER
+    }
     private val tempRect = RectF()
     private val tempLassoPath = Path()
+    private val hudRect = RectF()
 
     fun syncState(
         project: StudioProject,
@@ -339,6 +423,8 @@ private class StudioCanvasSurfaceView(
             }
         }
         val targetCanvas = cachedSceneCanvas ?: Canvas(targetBmp).also { cachedSceneCanvas = it }
+        val hideRulerForLiveDrag = isToolTransformMode && toolTransformTarget == 1
+        val hideCharForLiveDrag = isToolTransformMode && toolTransformTarget == 2
         RenderCompositor.renderPage(
             context = context,
             target = targetCanvas,
@@ -348,8 +434,8 @@ private class StudioCanvasSurfaceView(
             layerBitmaps = layerBitmaps,
             allBrushes = allBrushes,
             importedFonts = importedFonts,
-            guides = p.guides,
-            characterGuide = p.characterGuide,
+            guides = if (hideRulerForLiveDrag) p.guides.copy(rulerType = RulerType.NONE) else p.guides,
+            characterGuide = if (hideCharForLiveDrag) p.characterGuide.copy(enabled = false) else p.characterGuide,
             includeGuides = true,
             includeTransparencyGrid = true,
             transparentBgForExport = false,
@@ -357,6 +443,48 @@ private class StudioCanvasSurfaceView(
             useScratchPool = true
         )
         sceneDirty = false
+    }
+
+    private fun hasHoldMovableTool(p: StudioProject): Boolean {
+        val hasRuler = p.guides.rulerType != RulerType.NONE
+        val hasCharGuide = p.characterGuide.enabled && !p.characterGuide.locked
+        return hasRuler || hasCharGuide
+    }
+
+    private fun cancelToolHold() {
+        toolHoldPending = false
+        toolHoldProgress = 0f
+        holdHandler.removeCallbacks(toolHoldTickRunnable)
+    }
+
+    private fun activateToolTransformMode() {
+        val p = project ?: return
+        toolHoldPending = false
+        toolHoldProgress = 1f
+        isToolTransformMode = true
+        toolTransformDidChange = false
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        if (p.guides.rulerType != RulerType.NONE) {
+            toolTransformTarget = 1
+            liveRulerX = p.guides.rulerX
+            liveRulerY = p.guides.rulerY
+            liveRulerRadius = p.guides.rulerRadius
+            liveRulerAngleDeg = p.guides.rulerAngleDeg
+            liveRulerEllipseRatio = p.guides.rulerEllipseRatio
+            sceneDirty = true
+        } else if (p.characterGuide.enabled && !p.characterGuide.locked) {
+            toolTransformTarget = 2
+            liveCharCx = p.characterGuide.centerX
+            liveCharCy = p.characterGuide.centerY
+            liveCharScale = p.characterGuide.scale
+            liveCharRot = p.characterGuide.rotationDeg
+            isEditingCharGuide = true
+            sceneDirty = true
+        } else {
+            isToolTransformMode = false
+            toolTransformTarget = 0
+        }
+        invalidate()
     }
 
     private fun clampPan(p: StudioProject) {
@@ -558,8 +686,11 @@ private class StudioCanvasSurfaceView(
         }
 
         // Live interactive Character Construction Guide overlay when in Move & Resize mode
+        // or during 2-finger 2.5s hold transform mode
         val cg = p.characterGuide
-        if (cg.enabled && cg.editModeOnCanvas) {
+        val drawLiveChar = (cg.enabled && cg.editModeOnCanvas) ||
+            (isToolTransformMode && toolTransformTarget == 2)
+        if (drawLiveChar) {
             val liveCfg = cg.copy(
                 centerX = liveCharCx,
                 centerY = liveCharCy,
@@ -575,7 +706,116 @@ private class StudioCanvasSurfaceView(
             )
         }
 
+        // Live glowing Ruler overlay during 2-finger 2.5s hold transform mode
+        if (isToolTransformMode && toolTransformTarget == 1 && p.guides.rulerType != RulerType.NONE) {
+            drawLiveRulerOverlay(canvas, p.widthPx.toFloat(), p.heightPx.toFloat(), p.guides.rulerType)
+        }
+
         canvas.restore()
+
+        // Crisp screen-space HUD overlays (unaffected by canvas zoom/rotation)
+        if (toolHoldPending && toolHoldProgress > 0.08f) {
+            drawToolHoldProgressHud(canvas, p)
+        } else if (isToolTransformMode) {
+            drawActiveToolTransformHud(canvas, p)
+        }
+    }
+
+    private fun drawLiveRulerOverlay(canvas: Canvas, w: Float, h: Float, rulerType: RulerType) {
+        val uiPx = (1f / lastTotalScale).coerceIn(0.35f, 3.5f)
+        liveToolGlowPaint.strokeWidth = 10f * uiPx
+        liveToolCorePaint.strokeWidth = 3.5f * uiPx
+
+        val rx = liveRulerX * w
+        val ry = liveRulerY * h
+        val rad = liveRulerRadius * min(w, h)
+
+        when (rulerType) {
+            RulerType.HORIZONTAL -> {
+                canvas.drawLine(0f, ry, w, ry, liveToolGlowPaint)
+                canvas.drawLine(0f, ry, w, ry, liveToolCorePaint)
+            }
+            RulerType.VERTICAL -> {
+                canvas.drawLine(rx, 0f, rx, h, liveToolGlowPaint)
+                canvas.drawLine(rx, 0f, rx, h, liveToolCorePaint)
+            }
+            RulerType.STRAIGHT, RulerType.PARALLEL -> {
+                val ang = Math.toRadians(liveRulerAngleDeg.toDouble())
+                val ux = cos(ang).toFloat() * w
+                val uy = sin(ang).toFloat() * w
+                canvas.drawLine(rx - ux, ry - uy, rx + ux, ry + uy, liveToolGlowPaint)
+                canvas.drawLine(rx - ux, ry - uy, rx + ux, ry + uy, liveToolCorePaint)
+                if (rulerType == RulerType.PARALLEL) {
+                    val nx = -sin(ang).toFloat() * 90f
+                    val ny = cos(ang).toFloat() * 90f
+                    canvas.drawLine(rx - ux + nx, ry - uy + ny, rx + ux + nx, ry + uy + ny, liveToolCorePaint)
+                    canvas.drawLine(rx - ux - nx, ry - uy - ny, rx + ux - nx, ry + uy - ny, liveToolCorePaint)
+                }
+            }
+            RulerType.CIRCLE -> {
+                canvas.drawCircle(rx, ry, rad, liveToolGlowPaint)
+                canvas.drawCircle(rx, ry, rad, liveToolCorePaint)
+            }
+            RulerType.ELLIPSE -> {
+                val r2 = rad * liveRulerEllipseRatio.coerceIn(0.2f, 1.5f)
+                tempRect.set(rx - rad, ry - r2, rx + rad, ry + r2)
+                canvas.drawOval(tempRect, liveToolGlowPaint)
+                canvas.drawOval(tempRect, liveToolCorePaint)
+            }
+            RulerType.CURVE -> {
+                val r2 = rad * 1.4f
+                tempRect.set(rx - r2, ry - r2, rx + r2, ry + r2)
+                canvas.drawArc(tempRect, 200f, 140f, false, liveToolGlowPaint)
+                canvas.drawArc(tempRect, 200f, 140f, false, liveToolCorePaint)
+            }
+            RulerType.NONE -> Unit
+        }
+        // Center anchor handle crosshair
+        val hr = 11f * uiPx
+        canvas.drawCircle(rx, ry, hr, liveToolHandleFill)
+        canvas.drawCircle(rx, ry, hr * 1.4f, liveToolCorePaint)
+    }
+
+    private fun drawToolHoldProgressHud(canvas: Canvas, p: StudioProject) {
+        val labelName = if (p.guides.rulerType != RulerType.NONE) p.guides.rulerType.label else "Face Guide"
+        val remainSec = max(0f, ((1f - toolHoldProgress) * toolHoldDurationMs) / 1000f)
+        val cx = toolHoldOriginFx.coerceIn(80f * viewDensity, width - 80f * viewDensity)
+        val cy = (toolHoldOriginFy - 58f * viewDensity).coerceIn(58f * viewDensity, height - 80f * viewDensity)
+        val ringR = 26f * viewDensity
+        hudRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR)
+        canvas.drawCircle(cx, cy, ringR + 6f * viewDensity, hudPillBgPaint)
+        canvas.drawCircle(cx, cy, ringR, hudRingTrackPaint)
+        canvas.drawArc(hudRect, -90f, 360f * toolHoldProgress, false, hudRingFillPaint)
+        canvas.drawText(String.format(Locale.US, "%.1fs", remainSec), cx, cy + 4.5f * viewDensity, hudTextPaint)
+
+        val pillText = "Hold to move $labelName"
+        val tw = hudSubTextPaint.measureText(pillText) + 28f * viewDensity
+        val py = cy + ringR + 14f * viewDensity
+        hudRect.set(cx - tw * 0.5f, py, cx + tw * 0.5f, py + 26f * viewDensity)
+        canvas.drawRoundRect(hudRect, 13f * viewDensity, 13f * viewDensity, hudPillBgPaint)
+        canvas.drawRoundRect(hudRect, 13f * viewDensity, 13f * viewDensity, hudPillBorderPaint)
+        canvas.drawText(pillText, cx, py + 17f * viewDensity, hudSubTextPaint)
+    }
+
+    private fun drawActiveToolTransformHud(canvas: Canvas, p: StudioProject) {
+        val label = if (toolTransformTarget == 1) {
+            val rt = p.guides.rulerType
+            val detail = when (rt) {
+                RulerType.STRAIGHT, RulerType.PARALLEL -> " · ${liveRulerAngleDeg.toInt()}°"
+                RulerType.CIRCLE, RulerType.ELLIPSE, RulerType.CURVE -> " · R ${(liveRulerRadius * 100).toInt()}%"
+                else -> ""
+            }
+            "Moving ${rt.label}$detail — Drag · Pinch · Rotate"
+        } else {
+            "Moving Face Guide — Drag · Pinch · Rotate"
+        }
+        val tw = hudTextPaint.measureText(label) + 36f * viewDensity
+        val cx = width * 0.5f
+        val topY = 18f * viewDensity
+        hudRect.set(cx - tw * 0.5f, topY, cx + tw * 0.5f, topY + 34f * viewDensity)
+        canvas.drawRoundRect(hudRect, 17f * viewDensity, 17f * viewDensity, hudPillBgPaint)
+        canvas.drawRoundRect(hudRect, 17f * viewDensity, 17f * viewDensity, hudPillBorderPaint)
+        canvas.drawText(label, cx, topY + 21.5f * viewDensity, hudTextPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -604,6 +844,21 @@ private class StudioCanvasSurfaceView(
                 prevFocusY = (event.getY(0) + event.getY(1)) * 0.5f
                 prevSpan = max(10f, hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0)))
                 prevAngle = Math.toDegrees(atan2((event.getY(1) - event.getY(0)).toDouble(), (event.getX(1) - event.getX(0)).toDouble())).toFloat()
+
+                // Start 2.5s hold ONLY when a movable construction tool is active (ruler/circle/ellipse/curve/face guide)
+                if (!editingChar && event.pointerCount == 2 && hasHoldMovableTool(p)) {
+                    toolHoldPending = true
+                    toolHoldStartMs = SystemClock.uptimeMillis()
+                    toolHoldProgress = 0f
+                    toolHoldOriginFx = prevFocusX
+                    toolHoldOriginFy = prevFocusY
+                    toolHoldOriginSpan = prevSpan
+                    holdHandler.removeCallbacks(toolHoldTickRunnable)
+                    holdHandler.post(toolHoldTickRunnable)
+                }
+            }
+            if (event.pointerCount > 2 && toolHoldPending) {
+                cancelToolHold()
             }
             maxPointersInGesture = max(maxPointersInGesture, event.pointerCount)
 
@@ -612,10 +867,49 @@ private class StudioCanvasSurfaceView(
                 val fy = (event.getY(0) + event.getY(1)) * 0.5f
                 val span = max(10f, hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0)))
                 val angle = Math.toDegrees(atan2((event.getY(1) - event.getY(0)).toDouble(), (event.getX(1) - event.getX(0)).toDouble())).toFloat()
+
+                if (toolHoldPending) {
+                    val movedFromHold = hypot(fx - toolHoldOriginFx, fy - toolHoldOriginFy) > holdMoveSlopPx ||
+                        abs(span - toolHoldOriginSpan) > holdMoveSlopPx
+                    if (movedFromHold) {
+                        cancelToolHold()
+                    } else {
+                        // Stay steady while charging the 2.5s hold ring (don't drift the canvas!)
+                        prevFocusX = fx; prevFocusY = fy; prevSpan = span; prevAngle = angle
+                        invalidate()
+                        return true
+                    }
+                }
+
                 if (hypot(fx - prevFocusX, fy - prevFocusY) > 4f || abs(span - prevSpan) > 4f) {
                     multiTouchMoved = true
                 }
-                if (editingChar) {
+
+                if (isToolTransformMode) {
+                    // 2.5s hold unlocked! Drag, pinch, and rotate the active construction tool itself.
+                    toolTransformDidChange = true
+                    val prevCanvas = toCanvasPoint(prevFocusX, prevFocusY, 1f)
+                    val curCanvas = toCanvasPoint(fx, fy, 1f)
+                    var dAngle = angle - prevAngle
+                    while (dAngle > 180f) dAngle -= 360f
+                    while (dAngle < -180f) dAngle += 360f
+                    if (toolTransformTarget == 1) {
+                        liveRulerX = (liveRulerX + (curCanvas.x - prevCanvas.x) / p.widthPx.toFloat()).coerceIn(0.02f, 0.98f)
+                        liveRulerY = (liveRulerY + (curCanvas.y - prevCanvas.y) / p.heightPx.toFloat()).coerceIn(0.02f, 0.98f)
+                        liveRulerRadius = (liveRulerRadius * (span / prevSpan)).coerceIn(0.06f, 0.65f)
+                        if (abs(dAngle) < 35f) {
+                            var nextAng = liveRulerAngleDeg + dAngle
+                            while (nextAng > 90f) nextAng -= 180f
+                            while (nextAng < -90f) nextAng += 180f
+                            liveRulerAngleDeg = nextAng
+                        }
+                    } else if (toolTransformTarget == 2) {
+                        liveCharCx = (liveCharCx + (curCanvas.x - prevCanvas.x) / p.widthPx.toFloat()).coerceIn(0.05f, 0.95f)
+                        liveCharCy = (liveCharCy + (curCanvas.y - prevCanvas.y) / p.heightPx.toFloat()).coerceIn(0.05f, 0.95f)
+                        liveCharScale = (liveCharScale * (span / prevSpan)).coerceIn(0.14f, 1.25f)
+                        if (abs(dAngle) < 35f) liveCharRot += dAngle
+                    }
+                } else if (editingChar) {
                     // Pinch with 2 fingers directly moves, resizes, and rotates the Character Guide!
                     val prevCanvas = toCanvasPoint(prevFocusX, prevFocusY, 1f)
                     val curCanvas = toCanvasPoint(fx, fy, 1f)
@@ -653,6 +947,7 @@ private class StudioCanvasSurfaceView(
                 prevFocusX = fx; prevFocusY = fy; prevSpan = span; prevAngle = angle
                 invalidate()
             } else if (event.actionMasked == MotionEvent.ACTION_POINTER_UP && event.pointerCount == 2) {
+                if (toolHoldPending) cancelToolHold()
                 val remainingIdx = if (event.actionIndex == 0) 1 else 0
                 prevFocusX = event.getX(remainingIdx)
                 prevFocusY = event.getY(remainingIdx)
@@ -662,18 +957,38 @@ private class StudioCanvasSurfaceView(
 
         if (isMultiTouch) {
             if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                if (toolHoldPending) cancelToolHold()
                 val elapsed = System.currentTimeMillis() - multiTouchStartMs
-                if (!multiTouchMoved && elapsed < 260L) {
-                    if (maxPointersInGesture == 2 && settings.twoFingerTapUndo) viewModel.undo()
-                    else if (maxPointersInGesture >= 3 && settings.threeFingerTapRedo) viewModel.redo()
-                }
-                if (isEditingCharGuide) {
-                    if (multiTouchMoved) {
+                if (isToolTransformMode) {
+                    if (toolTransformTarget == 1 && toolTransformDidChange) {
+                        val rx = liveRulerX
+                        val ry = liveRulerY
+                        val rad = liveRulerRadius
+                        val ang = liveRulerAngleDeg
+                        viewModel.updateGuides {
+                            it.copy(rulerX = rx, rulerY = ry, rulerRadius = rad, rulerAngleDeg = ang)
+                        }
+                    } else if (toolTransformTarget == 2 && toolTransformDidChange) {
                         viewModel.setCharacterGuideTransform(liveCharCx, liveCharCy, liveCharScale, liveCharRot)
                     }
+                    isToolTransformMode = false
+                    toolTransformTarget = 0
+                    toolTransformDidChange = false
                     isEditingCharGuide = false
-                } else if (!pageLocked && multiTouchMoved) {
-                    viewModel.setViewTransform(zoomScale * 100f, rotationDeg)
+                    sceneDirty = true
+                } else {
+                    if (!multiTouchMoved && elapsed < 260L) {
+                        if (maxPointersInGesture == 2 && settings.twoFingerTapUndo) viewModel.undo()
+                        else if (maxPointersInGesture >= 3 && settings.threeFingerTapRedo) viewModel.redo()
+                    }
+                    if (isEditingCharGuide) {
+                        if (multiTouchMoved) {
+                            viewModel.setCharacterGuideTransform(liveCharCx, liveCharCy, liveCharScale, liveCharRot)
+                        }
+                        isEditingCharGuide = false
+                    } else if (!pageLocked && multiTouchMoved) {
+                        viewModel.setViewTransform(zoomScale * 100f, rotationDeg)
+                    }
                 }
                 isMultiTouch = false
                 maxPointersInGesture = 0
@@ -937,6 +1252,7 @@ private class StudioCanvasSurfaceView(
     }
 
     override fun onDetachedFromWindow() {
+        cancelToolHold()
         cachedSceneBitmap?.let { if (!it.isRecycled) it.recycle() }
         cachedSceneBitmap = null
         cachedSceneCanvas = null

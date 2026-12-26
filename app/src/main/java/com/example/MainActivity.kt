@@ -15,6 +15,7 @@ import com.example.ui.screens.ExportStudioScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.NewProjectDialog
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.TutorialLabScreen
 import com.example.ui.screens.WorkspaceScreen
 import com.example.ui.theme.KomaStudioTheme
 import com.example.viewmodel.StudioViewModel
@@ -63,6 +64,7 @@ class MainActivity : ComponentActivity() {
                         viewModel = vm
                     )
                     StudioRoute.EXPORT_STUDIO -> ExportStudioScreen(ui = ui, viewModel = vm)
+                    StudioRoute.TUTORIAL_LAB -> TutorialLabScreen(ui = ui, viewModel = vm)
                     StudioRoute.SETTINGS -> SettingsScreen(
                         settings = settings,
                         storageStats = ui.storageStats,

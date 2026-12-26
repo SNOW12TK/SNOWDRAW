@@ -5,6 +5,7 @@ enum class StudioRoute {
     WORKSPACE,
     BRUSH_STUDIO,
     EXPORT_STUDIO,
+    TUTORIAL_LAB,
     SETTINGS
 }
 

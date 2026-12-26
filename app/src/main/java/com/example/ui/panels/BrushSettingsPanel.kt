@@ -346,10 +346,52 @@ private fun EraserInspector(
 @Composable
 private fun FillInspector(settings: FillSettings, viewModel: StudioViewModel) {
     Text("Fill Bucket", style = MaterialTheme.typography.titleMedium)
+
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        FilterChip(
+            selected = !settings.eraseFill,
+            onClick = { viewModel.updateFillSettings { it.copy(eraseFill = false) } },
+            label = { Text("Fill Color") },
+            modifier = Modifier.testTag("fill_mode_color")
+        )
+        FilterChip(
+            selected = settings.eraseFill,
+            onClick = { viewModel.updateFillSettings { it.copy(eraseFill = true) } },
+            label = { Text("Clear / Erase") },
+            modifier = Modifier.testTag("fill_mode_erase")
+        )
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        FilterChip(
+            selected = settings.contiguousOnly,
+            onClick = { viewModel.updateFillSettings { it.copy(contiguousOnly = true) } },
+            label = { Text("Contiguous Area") },
+            modifier = Modifier.testTag("fill_scope_contiguous")
+        )
+        FilterChip(
+            selected = !settings.contiguousOnly,
+            onClick = { viewModel.updateFillSettings { it.copy(contiguousOnly = false) } },
+            label = { Text("All Matching Color") },
+            modifier = Modifier.testTag("fill_scope_global")
+        )
+    }
+
     StudioSlider("Tolerance", settings.tolerance.toFloat(), 4f..120f, "${settings.tolerance}", { v ->
         viewModel.updateFillSettings { it.copy(tolerance = v.toInt()) }
     })
-    StudioSlider("Gap Expand", settings.expandPx.toFloat(), 0f..3f, "${settings.expandPx} px", { v ->
+    if (!settings.eraseFill) {
+        StudioSlider("Fill Opacity", settings.opacity, 0.05f..1f, "${(settings.opacity * 100).toInt()}%", { v ->
+            viewModel.updateFillSettings { it.copy(opacity = v) }
+        })
+    }
+    StudioSlider("Close Gap / Expand", settings.expandPx.toFloat(), 0f..4f, "${settings.expandPx} px", { v ->
         viewModel.updateFillSettings { it.copy(expandPx = v.toInt()) }
     })
     Row(
@@ -357,14 +399,28 @@ private fun FillInspector(settings: FillSettings, viewModel: StudioViewModel) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text("Sample All Layers", style = MaterialTheme.typography.bodyMedium)
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Sample All Layers", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "Detects line art across visible layers",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         Switch(
             checked = settings.sampleAllLayers,
-            onCheckedChange = { on -> viewModel.updateFillSettings { it.copy(sampleAllLayers = on) } }
+            onCheckedChange = { on -> viewModel.updateFillSettings { it.copy(sampleAllLayers = on) } },
+            modifier = Modifier.testTag("fill_sample_all_switch")
         )
     }
     Text(
-        "Tap any enclosed area on the canvas to flood-fill cleanly inside line art.",
+        if (settings.eraseFill) {
+            "Tap any filled area to clear it to transparent."
+        } else if (settings.contiguousOnly) {
+            "Tap inside line art to fill fast with low-RAM undo. Raise Close Gap to cover tiny openings."
+        } else {
+            "Tap any color to replace every matching pixel on the active layer."
+        },
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )

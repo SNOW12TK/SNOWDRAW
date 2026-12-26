@@ -61,6 +61,11 @@ fun GuidesPanel(
             }
         }
         if (guides.rulerType != RulerType.NONE) {
+            Text(
+                "Tip: Hold 2 fingers steady for 2.5s on the canvas to drag, resize, and rotate this tool.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,

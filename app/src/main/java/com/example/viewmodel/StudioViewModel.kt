@@ -39,6 +39,7 @@ import com.example.engine.HistorySnapshot
 import com.example.engine.RenderCompositor
 import com.example.model.AppSettings
 import com.example.model.BlendModeType
+import com.example.model.BodyGender
 import com.example.model.BrushCategory
 import com.example.model.BrushEngineType
 import com.example.model.BrushPreset
@@ -73,6 +74,7 @@ import com.example.model.StudioProject
 import com.example.model.StudioRoute
 import com.example.model.TextObject
 import com.example.model.ToolType
+import com.example.model.TutorialCategory
 import com.example.model.VectorEraserSubMode
 import com.example.model.VectorStroke
 import kotlinx.coroutines.Dispatchers
@@ -135,7 +137,10 @@ data class StudioUiState(
     val lastExportResult: ExportResult? = null,
     val recoveryProjectId: String? = null,
     val recoveryProjectName: String? = null,
-    val storageStats: StorageStats = StorageStats()
+    val storageStats: StorageStats = StorageStats(),
+    val tutorialCategory: TutorialCategory = TutorialCategory.BODY,
+    val tutorialPresetIndex: Int = 0,
+    val tutorialGender: BodyGender = BodyGender.GIRL
 )
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -171,6 +176,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var clipboardBitmap: Bitmap? = null
     private var autosaveJob: Job? = null
     private var isDirty = false
+    private val fillInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val _ui = MutableStateFlow(StudioUiState())
     val ui: StateFlow<StudioUiState> = _ui.asStateFlow()
@@ -286,6 +292,167 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val id = _ui.value.recoveryProjectId ?: return
         viewModelScope.launch { db.projectIndexDao().setDirty(id, false) }
         _ui.update { it.copy(recoveryProjectId = null, recoveryProjectName = null) }
+    }
+
+    // ─── H SECTION: ANATOMY & TUTORIAL LAB ───
+    fun openTutorialLab(
+        category: TutorialCategory = _ui.value.tutorialCategory,
+        presetIndex: Int = 0,
+        gender: BodyGender = _ui.value.tutorialGender
+    ) {
+        _ui.update {
+            it.copy(
+                route = StudioRoute.TUTORIAL_LAB,
+                tutorialCategory = category,
+                tutorialPresetIndex = presetIndex,
+                tutorialGender = gender,
+                showBrushPopup = false,
+                showColorPopup = false
+            )
+        }
+    }
+
+    fun updateTutorialSelection(
+        category: TutorialCategory = _ui.value.tutorialCategory,
+        presetIndex: Int = _ui.value.tutorialPresetIndex,
+        gender: BodyGender = _ui.value.tutorialGender
+    ) {
+        _ui.update {
+            it.copy(
+                tutorialCategory = category,
+                tutorialPresetIndex = presetIndex,
+                tutorialGender = gender
+            )
+        }
+    }
+
+    /**
+     * Moves a practice sketch and/or anatomy tutorial guide straight into either
+     * the currently open Manga Project (as a new Sketch layer) or a brand-new Manga Project.
+     */
+    fun sendPracticeToManga(
+        title: String,
+        compositeBitmap: Bitmap,
+        addToCurrentProject: Boolean
+    ) {
+        val existingProj = _ui.value.project
+        val existingPage = activePage
+        if (addToCurrentProject && existingProj != null && existingPage != null) {
+            val newId = UUID.randomUUID().toString()
+            val layerBmp = createBlankBitmap(existingProj.widthPx, existingProj.heightPx)
+            val c = Canvas(layerBmp)
+            val scale = minOf(
+                existingProj.widthPx.toFloat() / compositeBitmap.width.coerceAtLeast(1),
+                existingProj.heightPx.toFloat() / compositeBitmap.height.coerceAtLeast(1)
+            )
+            val dw = compositeBitmap.width * scale
+            val dh = compositeBitmap.height * scale
+            val dst = RectF(
+                (existingProj.widthPx - dw) * 0.5f,
+                (existingProj.heightPx - dh) * 0.5f,
+                (existingProj.widthPx + dw) * 0.5f,
+                (existingProj.heightPx + dh) * 0.5f
+            )
+            c.drawBitmap(compositeBitmap, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            compositeBitmap.recycle()
+
+            layerBitmaps[newId] = layerBmp
+            layersWithUnrecordedBase.add(newId)
+            val sketchLayer = LayerMeta(
+                id = newId,
+                name = "H Study: ${title.take(18)}",
+                type = LayerType.SKETCH,
+                opacity = 0.85f
+            )
+            val after = existingPage.copy(layers = existingPage.layers + sketchLayer)
+            pushHistory(HistorySnapshot.PageMetaDelta("Import H Study", existingPage, after))
+            replaceActivePage(after)
+            _ui.update {
+                it.copy(
+                    activeLayerId = newId,
+                    route = StudioRoute.WORKSPACE,
+                    toastMessage = "Added '$title' to Sketch layer"
+                )
+            }
+            markDirty()
+            return
+        }
+
+        // Create a fresh Manga Creator Project pre-loaded with the H study on its Sketch layer!
+        viewModelScope.launch {
+            recycleAllBitmaps()
+            clearAllRecordedStrokes(markExistingAsUnrecorded = false)
+            history.clear()
+            val projId = UUID.randomUUID().toString()
+            val pageId = UUID.randomUUID().toString()
+            val colorId = UUID.randomUUID().toString()
+            val sketchId = UUID.randomUUID().toString()
+            val inkId = UUID.randomUUID().toString()
+            val w = 1200
+            val h = 1600
+
+            val sketchBmp = createBlankBitmap(w, h)
+            val c = Canvas(sketchBmp)
+            val scale = minOf(
+                w.toFloat() / compositeBitmap.width.coerceAtLeast(1),
+                h.toFloat() / compositeBitmap.height.coerceAtLeast(1)
+            )
+            val dw = compositeBitmap.width * scale
+            val dh = compositeBitmap.height * scale
+            val dst = RectF((w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f)
+            c.drawBitmap(compositeBitmap, null, dst, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+            compositeBitmap.recycle()
+
+            layerBitmaps[colorId] = createBlankBitmap(w, h)
+            layerBitmaps[sketchId] = sketchBmp
+            layersWithUnrecordedBase.add(sketchId)
+            layerBitmaps[inkId] = createBlankBitmap(w, h)
+
+            val layers = listOf(
+                LayerMeta(id = colorId, name = "Base Colours", type = LayerType.COLOUR),
+                LayerMeta(id = sketchId, name = "H Study: ${title.take(18)}", type = LayerType.SKETCH, opacity = 0.72f),
+                LayerMeta(id = inkId, name = "Line Art", type = LayerType.INK)
+            )
+            val page = MangaPage(
+                id = pageId,
+                name = "Page 1",
+                chapterName = "Chapter 1",
+                orderIndex = 0,
+                canvasBgMode = CanvasBgMode.WHITE,
+                bgColorArgb = 0xFFFFFFFFL,
+                layers = layers
+            )
+            val project = StudioProject(
+                id = projId,
+                name = "Manga — ${title.take(20)}",
+                category = ProjectCategory.MANGA,
+                widthPx = w,
+                heightPx = h,
+                dpi = 300,
+                readingDirection = ReadingDirection.RTL,
+                pages = listOf(page),
+                activePageId = pageId,
+                recentColors = listOf(0xFF14151CL, 0xFF7C6AF6L, 0xFFE85670L, 0xFF2EC5E6L, 0xFFF7CDB8L, 0xFFFFFFFFL)
+            )
+            _ui.update {
+                it.copy(
+                    project = project,
+                    activeLayerId = inkId,
+                    route = StudioRoute.WORKSPACE,
+                    zoomPercent = 100f,
+                    canvasRotationDeg = 0f,
+                    canvasFlipH = false,
+                    canvasFlipV = false,
+                    selectionRect = null,
+                    selectionPathPoints = emptyList(),
+                    canvasRevision = it.canvasRevision + 1,
+                    saveStatus = SaveStatus.IDLE,
+                    toastMessage = "Created Manga project with '$title' on Sketch layer"
+                )
+            }
+            markDirty()
+            saveCurrentProject(silent = true)
+        }
     }
 
     // ─── PROJECT LIFECYCLE ───
@@ -1127,34 +1294,72 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _ui.update { it.copy(toastMessage = "Select an unlocked raster layer to fill") }
             return
         }
+        if (!fillInProgress.compareAndSet(false, true)) return
+
+        val settings = _ui.value.fillSettings
+        val fillColorArgb = _ui.value.primaryColorArgb.toInt()
+        val clip = activeSelectionPath() ?: activePanelClipPath()
+        val visibleRasterCount = pg.layers.count {
+            it.visible && it.type != LayerType.GROUP && it.type != LayerType.VECTOR
+        }
+        val useCompositeSample = settings.sampleAllLayers && visibleRasterCount > 1
+
         viewModelScope.launch(Dispatchers.Default) {
-            val target = layerBitmaps.getOrPut(layerId) { createBlankBitmap(proj.widthPx, proj.heightPx) }
-            val before = target.copy(Bitmap.Config.ARGB_8888, false)
-            val sample = if (_ui.value.fillSettings.sampleAllLayers) {
-                Bitmap.createBitmap(proj.widthPx, proj.heightPx, Bitmap.Config.ARGB_8888).also {
-                    RenderCompositor.renderPage(
-                        getApplication(), Canvas(it), proj.widthPx, proj.heightPx,
-                        pg, layerBitmaps, allBrushes.value, importedFonts.value, includeGuides = false
-                    )
+            try {
+                val target = layerBitmaps.getOrPut(layerId) { createBlankBitmap(proj.widthPx, proj.heightPx) }
+                val sample = if (useCompositeSample) {
+                    Bitmap.createBitmap(proj.widthPx, proj.heightPx, Bitmap.Config.ARGB_8888).also {
+                        RenderCompositor.renderPage(
+                            getApplication(), Canvas(it), proj.widthPx, proj.heightPx,
+                            pg, layerBitmaps, allBrushes.value, importedFonts.value,
+                            includeGuides = false,
+                            useScratchPool = false
+                        )
+                    }
+                } else {
+                    target
                 }
-            } else target
-            FillAndSelectionEngine.floodFill(
-                target = target,
-                sampleBitmap = sample,
-                startX = x.toInt(),
-                startY = y.toInt(),
-                fillColorArgb = _ui.value.primaryColorArgb.toInt(),
-                tolerance = _ui.value.fillSettings.tolerance,
-                expandPx = _ui.value.fillSettings.expandPx,
-                clipPath = activeSelectionPath() ?: activePanelClipPath()
-            )
-            if (sample !== target) sample.recycle()
-            val after = target.copy(Bitmap.Config.ARGB_8888, false)
-            withContext(Dispatchers.Main) {
-                clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = true)
-                pushHistory(HistorySnapshot.BitmapDelta("Fill Bucket", pg.id, layerId, before, after))
-                bumpRevision()
-                markDirty()
+                val result = FillAndSelectionEngine.floodFill(
+                    target = target,
+                    sampleBitmap = sample,
+                    startX = x.toInt(),
+                    startY = y.toInt(),
+                    fillColorArgb = fillColorArgb,
+                    tolerance = settings.tolerance,
+                    expandPx = settings.expandPx,
+                    opacity = settings.opacity,
+                    contiguousOnly = settings.contiguousOnly,
+                    eraseFill = settings.eraseFill,
+                    clipPath = clip
+                )
+                if (sample !== target) sample.recycle()
+
+                withContext(Dispatchers.Main) {
+                    when (result) {
+                        is FillAndSelectionEngine.FloodFillResult.NoChange -> {
+                            _ui.update { it.copy(toastMessage = "No matching area to fill") }
+                        }
+                        is FillAndSelectionEngine.FloodFillResult.Filled -> {
+                            clearRecordedStrokesForLayer(layerId, hasUnrecordedPixels = true)
+                            pushHistory(
+                                HistorySnapshot.BitmapDelta(
+                                    label = if (settings.eraseFill) "Erase Fill" else "Fill Bucket",
+                                    pageId = pg.id,
+                                    layerId = layerId,
+                                    before = result.beforePatch,
+                                    after = result.afterPatch,
+                                    offsetX = result.offsetX,
+                                    offsetY = result.offsetY,
+                                    isFullReplace = false
+                                )
+                            )
+                            bumpRevision()
+                            markDirty()
+                        }
+                    }
+                }
+            } finally {
+                fillInProgress.set(false)
             }
         }
     }

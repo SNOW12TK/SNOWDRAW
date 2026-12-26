@@ -296,7 +296,10 @@ data class EraserSettings(
 data class FillSettings(
     val tolerance: Int = 34,
     val expandPx: Int = 1,
-    val sampleAllLayers: Boolean = true
+    val sampleAllLayers: Boolean = true,
+    val opacity: Float = 1f,
+    val contiguousOnly: Boolean = true,
+    val eraseFill: Boolean = false
 )
 
 @Immutable

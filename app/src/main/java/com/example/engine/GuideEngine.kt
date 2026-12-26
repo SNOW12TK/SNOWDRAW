@@ -31,9 +31,18 @@ object GuideEngine {
     ): CanvasPoint {
         if (guides.rulerSnapEnabled && guides.rulerType != RulerType.NONE) {
             return when (guides.rulerType) {
-                RulerType.HORIZONTAL -> point.copy(y = anchor?.y ?: (guides.rulerY * canvasH))
-                RulerType.VERTICAL -> point.copy(x = anchor?.x ?: (guides.rulerX * canvasW))
-                RulerType.STRAIGHT, RulerType.PARALLEL -> {
+                RulerType.HORIZONTAL -> point.copy(y = guides.rulerY * canvasH)
+                RulerType.VERTICAL -> point.copy(x = guides.rulerX * canvasW)
+                RulerType.STRAIGHT -> {
+                    val cx = guides.rulerX * canvasW
+                    val cy = guides.rulerY * canvasH
+                    val rad = Math.toRadians(guides.rulerAngleDeg.toDouble())
+                    val ux = cos(rad).toFloat()
+                    val uy = sin(rad).toFloat()
+                    val proj = (point.x - cx) * ux + (point.y - cy) * uy
+                    point.copy(x = cx + ux * proj, y = cy + uy * proj)
+                }
+                RulerType.PARALLEL -> {
                     val cx = anchor?.x ?: (guides.rulerX * canvasW)
                     val cy = anchor?.y ?: (guides.rulerY * canvasH)
                     val rad = Math.toRadians(guides.rulerAngleDeg.toDouble())
